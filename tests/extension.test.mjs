@@ -198,6 +198,78 @@ test('OpenEdu submits only fully answered questions and never clicks the same bu
   assert.equal(adapterUnderTest.submitAnswered(snapshot,answers),0);
   assert.deepEqual(clicks,['q1']);
 });
+test('adapter extracts per-field prompts for multiple text inputs inside one OpenEdu problem',async()=>{
+  const rendered={hidden:false,getAttribute:()=>null,getClientRects:()=>[{}]};
+  const makeTextField=labelText=>{
+    const label={...rendered,innerText:labelText};
+    return {...rendered,tagName:'INPUT',type:'text',disabled:false,readOnly:false,labels:[label],closest:()=>null};
+  };
+  const f1=makeTextField('Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека');
+  const f2=makeTextField('Несоответствие психофизических возможностей человека требованиям данной работы является нарушением __________ части действий человека');
+  const f3=makeTextField('Незнание норм и способов обеспечения безопасности является нарушением __________ части действий человека');
+  const problem={
+    ...rendered,
+    innerText:'Тесты для самоконтроля',
+    parentElement:{closest:()=>null},
+    querySelector:()=>null,
+    querySelectorAll:sel=>sel==='input,select,textarea'?[f1,f2,f3]:[],
+  };
+  const doc={
+    title:'Тест',
+    body:{cloneNode:()=>({innerText:'',querySelectorAll:()=>[]})},
+    querySelector:()=>null,
+    querySelectorAll:sel=>sel.includes('.problem')?[problem]:[],
+  };
+  const a=await adapter({document:doc,location:{href:'https://apps.openedu.ru/xblock/1',pathname:'/xblock/1'},getComputedStyle:()=>({visibility:'visible'})});
+  const snap=a.scan({includeContext:false});
+  assert.equal(snap.page.questions.length,1);
+  assert.deepEqual(Array.from(snap.page.questions[0].fields,f=>f.prompt),[
+    'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека',
+    'Несоответствие психофизических возможностей человека требованиям данной работы является нарушением __________ части действий человека',
+    'Незнание норм и способов обеспечения безопасности является нарушением __________ части действий человека',
+  ]);
+});
+test('adapter keeps separate checkbox sub-questions in one OpenEdu problem as separate fields',async()=>{
+  const rendered={hidden:false,getAttribute:()=>null,getClientRects:()=>[{}]};
+  const makeCheckboxGroup=(legendText,labels)=>{
+    const legend={...rendered,innerText:legendText};
+    const wrapper={...rendered,querySelector:sel=>sel.includes('legend')?legend:null};
+    return labels.map(text=>{
+      const label={...rendered,innerText:text,querySelectorAll:()=>[]};
+      return {...rendered,tagName:'INPUT',type:'checkbox',disabled:false,readOnly:false,labels:[label],
+        closest:sel=>sel.includes('.wrapper-problem-response')?wrapper:null};
+    });
+  };
+  const g1=makeCheckboxGroup('5. Какие опасные последствия для здоровья населения вызвала данная ситуация:',['опасность травм','опасность смерти']);
+  const g2=makeCheckboxGroup('6. Какие виды ущерба принесло данное опасное явление:',['экономический ущерб','экологический ущерб','социальный ущерб']);
+  const problem={
+    ...rendered,
+    innerText:'Ситуация',
+    parentElement:{closest:()=>null},
+    contains:()=>true,
+    querySelector:()=>null,
+    querySelectorAll:sel=>sel==='input,select,textarea'?[...g1,...g2]:[],
+  };
+  const doc={
+    title:'Тест',
+    body:{cloneNode:()=>({innerText:'',querySelectorAll:()=>[]})},
+    querySelector:()=>null,
+    querySelectorAll:sel=>sel.includes('.problem')?[problem]:[],
+  };
+  const a=await adapter({document:doc,location:{href:'https://apps.openedu.ru/xblock/1',pathname:'/xblock/1'},getComputedStyle:()=>({visibility:'visible'})});
+  const snap=a.scan({includeContext:false});
+  assert.equal(snap.page.questions.length,1);
+  assert.equal(snap.page.questions[0].fields.length,2);
+  assert.deepEqual(Array.from(snap.page.questions[0].fields,f=>f.prompt),[
+    '5. Какие опасные последствия для здоровья населения вызвала данная ситуация:',
+    '6. Какие виды ущерба принесло данное опасное явление:',
+  ]);
+  assert.deepEqual(Array.from(snap.page.questions[0].fields[1].options,o=>o.text),[
+    'экономический ущерб',
+    'экологический ущерб',
+    'социальный ущерб',
+  ]);
+});
 test('SyncShare picks a unique highest percentage and ignores a tie',async()=>{
   const leaf=textContent=>({textContent});
   const recommendation=(label,score)=>({querySelector:selector=>leaf(selector.includes('item-label')?label:score)});

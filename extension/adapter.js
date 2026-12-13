@@ -19,6 +19,32 @@
     if(!images.length)return caption;
     return [caption,...images].filter(Boolean).join(' — ');
   };
+  const fieldPrompt = (el, root, type) => {
+    const labelledBy = node => node?.getAttribute?.('aria-labelledby')?.split(/\s+/)
+      .map(id => el.ownerDocument?.getElementById(id)).filter(visible).map(text).filter(Boolean).join(' ') || '';
+    const wrapper = el.closest?.('.wrapper-problem-response,.capa_inputtype,fieldset');
+    const scoped = wrapper && wrapper !== root && (!root.contains || root.contains(wrapper)) ? wrapper : null;
+    if (type === 'radio' || type === 'checkbox') {
+      const legend = scoped?.querySelector?.('legend,.response-fieldset-legend,.problem-group-label');
+      const fromLegend = visible(legend) ? text(legend) : '';
+      return (fromLegend || labelledBy(el.closest?.('[role="radiogroup"]')) || labelledBy(scoped)).slice(0, 4000);
+    }
+    const labelText = Array.from(el.labels || []).filter(visible).map(text).filter(Boolean).join(' ');
+    if (labelText) return labelText.slice(0, 4000);
+    const closestLabel = el.closest?.('label');
+    if (closestLabel && visible(closestLabel)) {
+      const caption = text(closestLabel);
+      if (caption) return caption.slice(0, 4000);
+    }
+    const fromLabelledBy = labelledBy(el);
+    if (fromLabelledBy) return fromLabelledBy.slice(0, 4000);
+    const heading = scoped?.querySelector?.('.problem-group-label,.response-label,legend,p');
+    if (visible(heading)) {
+      const caption = text(heading);
+      if (caption) return caption.slice(0, 4000);
+    }
+    return (labelledBy(scoped) || el.getAttribute?.('aria-label') || '').slice(0, 4000);
+  };
   const roleChoice=el=>['radio','checkbox'].includes(el.getAttribute?.('role'))&&/^(?:true|false)$/.test(el.getAttribute('aria-checked')||'');
   const checkedChoice=el=>roleChoice(el)?el.getAttribute('aria-checked')==='true':el.checked;
   const hash = async data => [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(data))))].map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -35,8 +61,10 @@
         const type=generic&&roleChoice(el)?el.getAttribute('role'):el.type;
         if (!['radio','checkbox','text','textarea','number','select-one','select-multiple'].includes(type)) {unsupported.push(`Поле ${type}`);continue;}
         if(type==='select-multiple'){unsupported.push('Множественный список: требуется ручной выбор');continue;}
-        // Moodle gives each checkbox its own name; expose them as one option set.
-        const group=type==='checkbox'?'checkbox:choices':type==='radio'?
+        // Moodle gives each checkbox its own name; group by sub-question container when present.
+        const checkboxScope=type==='checkbox'?el.closest?.('.wrapper-problem-response,.capa_inputtype,fieldset,[role="group"]'):null;
+        const checkboxGroup=checkboxScope&&checkboxScope!==root&&(!root.contains||root.contains(checkboxScope))?checkboxScope:'checkbox:choices';
+        const group=type==='checkbox'?checkboxGroup:type==='radio'?
           (roleChoice(el)?el.closest('[role="radiogroup"]')||'aria-radio':`radio:${el.name||el.id}`):`single:${groups.size}`;
         if (!groups.has(group)) groups.set(group,[]);
         groups.get(group).push(el);
@@ -48,7 +76,8 @@
         if (type==='radio'||type==='checkbox') options=elements.map((e,i)=>({value:`o${i}`,text:generic&&roleChoice(e)?
           e.getAttribute('aria-label')||text(e)||fieldLabel(e):fieldLabel(e)}));
         if (type==='select') options=[...el.options].map((o,i)=>({value:`o${i}`,text:text(o)}));
-        fields.push({id:fid,type,options});
+        const fPrompt=fieldPrompt(el,root,type);
+        fields.push(fPrompt?{id:fid,type,prompt:fPrompt,options}:{id:fid,type,options});
         refs.set(fid,{type,elements,options,root});
       }
       const prompt=promptOf(root);

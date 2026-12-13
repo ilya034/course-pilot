@@ -355,10 +355,34 @@ function resolveField(field, entryAnswers) {
   return null;
 }
 
+function splitOptionlessSlice(slice, count) {
+  if (!slice || count <= 1) return null;
+  const cleaned = slice.replace(/^(?:нет ответа|unanswered|верно|неверно|correct|incorrect)\s+/iu, '').trim();
+  if (!cleaned) return null;
+
+  const byStatus = cleaned
+    .split(/(?:^|\s)(?:нет ответа|unanswered)(?=\s|$)/iu)
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (byStatus.length >= count && byStatus.slice(0, count).every(part => part.length >= 5)) {
+    return byStatus.slice(0, count);
+  }
+
+  const byDirective = cleaned
+    .split(/(?=(?:^|\s)(?:дополните|впишите|введите|укажите|заполните)(?=\s|$))/iu)
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (byDirective.length === count && byDirective.every(part => part.length >= 5)) {
+    return byDirective;
+  }
+
+  return null;
+}
+
 function extractFieldSegments(question) {
   const fields = Array.isArray(question.fields) ? question.fields : [];
   const raw = normalizeText(question.text);
-  if (!fields.length || !raw) return fields.map(() => raw);
+  if (!fields.length || !raw) return fields.map(() => ({ text: raw, shared: false }));
 
   if (fields.length === 1) {
     const opts = (fields[0].options || []).map(o => normalizeText(o.text)).filter(t => t.length >= 2);
@@ -367,7 +391,7 @@ function extractFieldSegments(question) {
       const idx = raw.indexOf(opt);
       if (idx >= 5 && (earliest === -1 || idx < earliest)) earliest = idx;
     }
-    return [earliest >= 5 ? raw.slice(0, earliest).trim() : raw];
+    return [{ text: earliest >= 5 ? raw.slice(0, earliest).trim() : raw, shared: false }];
   }
 
   const spans = [];
@@ -389,20 +413,76 @@ function extractFieldSegments(question) {
     if (firstStart !== -1) cursor = lastEnd;
   }
 
-  const segments = [];
+  const segments = new Array(fields.length);
   let segStart = 0;
   for (let i = 0; i < fields.length; i++) {
     const span = spans[i];
     if (span.firstStart !== -1) {
-      segments.push(raw.slice(segStart, span.firstStart).trim());
+      segments[i] = { text: raw.slice(segStart, span.firstStart).trim(), shared: false };
       segStart = span.lastEnd;
     } else {
-      const nextWithSpan = spans.slice(i + 1).find(s => s.firstStart !== -1);
-      const segEnd = nextWithSpan ? nextWithSpan.firstStart : raw.length;
-      segments.push(raw.slice(segStart, segEnd).trim());
+      let runEnd = i + 1;
+      while (runEnd < fields.length && spans[runEnd].firstStart === -1) runEnd++;
+      const segEnd = runEnd < fields.length ? spans[runEnd].firstStart : raw.length;
+      const slice = raw.slice(segStart, segEnd).trim();
+      const runLen = runEnd - i;
+      if (runLen === 1) {
+        segments[i] = { text: slice, shared: false };
+      } else {
+        const parts = splitOptionlessSlice(slice, runLen);
+        if (parts) {
+          for (let j = 0; j < runLen; j++) {
+            segments[i + j] = { text: parts[j], shared: false };
+          }
+        } else {
+          for (let j = 0; j < runLen; j++) {
+            segments[i + j] = { text: slice, shared: true, runIndex: j, runLength: runLen };
+          }
+        }
+      }
+      segStart = segEnd;
+      i = runEnd - 1;
     }
   }
   return segments;
+}
+
+function findContainedClusters(qNorm, indexed) {
+  const hits = [];
+  for (const item of indexed) {
+    if (item.norm.length >= 10) {
+      const idx = qNorm.indexOf(item.norm);
+      if (idx !== -1) {
+        hits.push({ item, start: idx, end: idx + item.norm.length, len: item.norm.length });
+        continue;
+      }
+    }
+    if (qNorm.length >= 15 && item.norm.includes(qNorm)) {
+      hits.push({ item, start: 0, end: qNorm.length, len: item.norm.length });
+    }
+  }
+  if (!hits.length) return [];
+  hits.sort((a, b) => a.start - b.start || b.len - a.len || a.item.idx - b.item.idx);
+  const clusters = [];
+  for (const hit of hits) {
+    const prev = clusters[clusters.length - 1];
+    if (prev && hit.start < prev.end) {
+      prev.end = Math.max(prev.end, hit.end);
+      prev.hits.push(hit);
+    } else {
+      clusters.push({ start: hit.start, end: hit.end, hits: [hit] });
+    }
+  }
+  return clusters.map(cluster => {
+    cluster.hits.sort((a, b) => b.len - a.len || a.item.idx - b.item.idx);
+    const maxLen = cluster.hits[0].len;
+    return {
+      start: cluster.start,
+      end: cluster.end,
+      maxLen,
+      candidates: cluster.hits.filter(h => maxLen - h.len <= 3).map(h => h.item),
+    };
+  });
 }
 
 function findCandidatesForPrompt(promptText, indexed, byExact) {
@@ -412,17 +492,16 @@ function findCandidatesForPrompt(promptText, indexed, byExact) {
   const exact = byExact.get(qNorm);
   if (exact?.length) return { candidates: exact, strong: true };
 
-  const contained = indexed.filter(item =>
-    (item.norm.length >= 10 && qNorm.includes(item.norm)) ||
-    (qNorm.length >= 15 && item.norm.includes(qNorm))
-  );
-  if (contained.length) {
-    contained.sort((a, b) => b.norm.length - a.norm.length || a.idx - b.idx);
-    const maxLen = contained[0].norm.length;
-    return {
-      candidates: contained.filter(item => maxLen - item.norm.length <= 3),
-      strong: true,
-    };
+  const clusters = findContainedClusters(qNorm, indexed);
+  if (clusters.length === 1) {
+    return { candidates: clusters[0].candidates, strong: true };
+  }
+  if (clusters.length > 1) {
+    const substantial = clusters.filter(c => c.maxLen >= 20);
+    if (substantial.length === 1) {
+      return { candidates: substantial[0].candidates, strong: true };
+    }
+    return { candidates: [], strong: false };
   }
 
   const qTokens = tokensOf(qNorm);
@@ -444,6 +523,27 @@ function findCandidatesForPrompt(promptText, indexed, byExact) {
     candidates: scored.filter(x => topScore - x.score <= 0.03).map(x => x.item),
     strong: false,
   };
+}
+
+function resolvedKey(field, values) {
+  if (field.type === 'text' || field.type === 'textarea') {
+    return JSON.stringify(values.map(v => normalizeOption(v)));
+  }
+  return JSON.stringify([...values].sort());
+}
+
+function resolveCandidates(field, candidates) {
+  const resolved = [];
+  for (const candidate of candidates) {
+    const values = resolveField(field, candidate.entry.answers);
+    if (values !== null) {
+      resolved.push({ key: resolvedKey(field, values), values });
+    }
+  }
+  if (!resolved.length) return null;
+  const uniqueKeys = new Set(resolved.map(r => r.key));
+  if (uniqueKeys.size === 1) return resolved[0].values;
+  return null;
 }
 
 export function matchQuestions(questions, entries) {
@@ -473,25 +573,41 @@ export function matchQuestions(questions, entries) {
     const segments = extractFieldSegments(question);
     const matchedFields = [];
     const unmatchedFields = [];
+    const sharedClusterCache = new Map();
 
     for (let i = 0; i < fields.length; i++) {
       const field = fields[i];
-      const { candidates, strong } = findCandidatesForPrompt(segments[i] || question.text, indexed, byExact);
-      const resolved = [];
-      for (const candidate of candidates) {
-        const values = resolveField(field, candidate.entry.answers);
-        if (values !== null) {
-          resolved.push({ key: JSON.stringify([...values].sort()), values });
+      let values = null;
+
+      if (typeof field.prompt === 'string' && field.prompt.trim()) {
+        const { candidates, strong } = findCandidatesForPrompt(field.prompt, indexed, byExact);
+        values = resolveCandidates(field, candidates, strong);
+      }
+
+      if (values === null) {
+        const seg = segments[i] || { text: question.text, shared: false };
+        if (seg.shared) {
+          let clusters = sharedClusterCache.get(seg.text);
+          if (!clusters) {
+            const qNorm = normalizeQuestion(seg.text);
+            const allClusters = qNorm ? findContainedClusters(qNorm, indexed) : [];
+            const substantial = allClusters.filter(c => c.maxLen >= 20);
+            clusters = allClusters.length === seg.runLength ? allClusters
+              : substantial.length === seg.runLength ? substantial
+              : [];
+            sharedClusterCache.set(seg.text, clusters);
+          }
+          if (clusters.length === seg.runLength) {
+            values = resolveCandidates(field, clusters[seg.runIndex].candidates, true);
+          }
+        } else {
+          const { candidates, strong } = findCandidatesForPrompt(seg.text || question.text, indexed, byExact);
+          values = resolveCandidates(field, candidates, strong);
         }
       }
 
-      if (!resolved.length) {
-        unmatchedFields.push(field);
-        continue;
-      }
-      const uniqueKeys = new Set(resolved.map(r => r.key));
-      if (uniqueKeys.size === 1 || strong) {
-        matchedFields.push({ id: field.id, values: resolved[0].values });
+      if (values !== null) {
+        matchedFields.push({ id: field.id, values });
       } else {
         unmatchedFields.push(field);
       }

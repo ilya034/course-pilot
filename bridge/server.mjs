@@ -59,6 +59,7 @@ export function validatePage(input) {
     const fieldIds = new Set();
     for (const f of q.fields) {
       if (!idPattern.test(f.id || '') || fieldIds.has(f.id) || !['radio', 'checkbox', 'select', 'text', 'textarea', 'number', 'file'].includes(f.type)) throw new Error('Invalid field');
+      if (f.prompt !== undefined && (typeof f.prompt !== 'string' || f.prompt.length > 10000)) throw new Error('Invalid field prompt');
       fieldIds.add(f.id);
       if (!Array.isArray(f.options) || f.options.length > 200) throw new Error('Invalid options');
       for (const o of f.options) if (typeof o.value !== 'string' || o.value.length > 5000 || typeof o.text !== 'string' || o.text.length > 10000) throw new Error('Invalid option');
@@ -66,7 +67,7 @@ export function validatePage(input) {
   }
   // Persist only expected data; never retain cookies or arbitrary extra properties.
   if(input.providerId!==undefined&&!/^[a-f0-9-]{36}$/.test(input.providerId))throw Error('Некорректный профиль модели.');
-  return { idempotencyKey: input.idempotencyKey, kind: input.kind,...(input.providerId?{providerId:input.providerId}:{}), page: { url: pageURL, title: p.title, context: p.context,...(p.courseURL?{courseURL:p.courseURL}:{}), questions: p.questions.map(q => ({ id: q.id, text: q.text, fields: q.fields.map(f => ({ id: f.id, type: f.type, options: f.options.map(o => ({ value: o.value, text: o.text })) })) })) } };
+  return { idempotencyKey: input.idempotencyKey, kind: input.kind,...(input.providerId?{providerId:input.providerId}:{}), page: { url: pageURL, title: p.title, context: p.context,...(p.courseURL?{courseURL:p.courseURL}:{}), questions: p.questions.map(q => ({ id: q.id, text: q.text, fields: q.fields.map(f => ({ id: f.id, type: f.type, ...(f.prompt ? { prompt: f.prompt } : {}), options: f.options.map(o => ({ value: o.value, text: o.text })) })) })) } };
 }
 
 export async function validateResult(result, request, dir) {

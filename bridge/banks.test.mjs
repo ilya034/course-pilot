@@ -175,6 +175,141 @@ test('matchQuestions resolves multi-field OpenEdu problems with embedded options
   assert.deepEqual(unmatched[0].fields.map(f => f.id), ['q0_f2']);
 });
 
+test('matchQuestions resolves multiple consecutive text fields in one OpenEdu problem without duplicating the longest match', () => {
+  const entries = [
+    {
+      question: 'Закон Йеркса-Додсона характеризует зависимость между...',
+      answers: ['активацией нервной системы и работоспособностью человека'],
+    },
+    {
+      question: 'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека.',
+      answers: ['Мотивационной'],
+    },
+    {
+      question: 'Несоответствие психофизических возможностей человека требованиям данной работы является нарушением __________ части действий человека.',
+      answers: ['Исполнительской'],
+    },
+    {
+      question: 'Незнание норм и способов обеспечения безопасности является нарушением __________ части действий человека.',
+      answers: ['Ориентировочной'],
+    },
+  ];
+  const radioField = {
+    id: 'q0_f0',
+    type: 'radio',
+    options: [
+      { value: 'o0', text: 'силой тока, напряжением и сопротивлением участка электрической цепи' },
+      { value: 'o1', text: 'активацией нервной системы и работоспособностью человека' },
+    ],
+  };
+
+  // 1. OpenEdu multi-field problem with "нет ответа" boundaries and no per-field prompt.
+  const withStatus = [{
+    id: 'q0',
+    text: 'Тесты для самоконтроля 4 points possible (graded) Выберите правильный вариант ответа Закон Йеркса-Додсона характеризует зависимость между... силой тока, напряжением и сопротивлением участка электрической цепи активацией нервной системы и работоспособностью человека нет ответа Дополните Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека нет ответа Дополните Несоответствие психофизических возможностей человека требованиям данной работы является нарушением __________ части действий человека нет ответа Дополните Незнание норм и способов обеспечения безопасности является нарушением __________ части действий человека нет ответа Отправить',
+    fields: [
+      radioField,
+      { id: 'q0_f1', type: 'text', options: [] },
+      { id: 'q0_f2', type: 'text', options: [] },
+      { id: 'q0_f3', type: 'text', options: [] },
+    ],
+  }];
+  const resStatus = matchQuestions(withStatus, entries);
+  assert.equal(resStatus.unmatched.length, 0);
+  assert.deepEqual(resStatus.matched, [{
+    id: 'q0',
+    fields: [
+      { id: 'q0_f0', values: ['o1'] },
+      { id: 'q0_f1', values: ['Мотивационной'] },
+      { id: 'q0_f2', values: ['Исполнительской'] },
+      { id: 'q0_f3', values: ['Ориентировочной'] },
+    ],
+  }]);
+
+  // 2. Without status or directive delimiters: aligns non-overlapping clusters by order of appearance.
+  const plain = [{
+    id: 'q0',
+    text: 'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека. Несоответствие психофизических возможностей человека требованиям данной работы является нарушением __________ части действий человека. Незнание норм и способов обеспечения безопасности является нарушением __________ части действий человека.',
+    fields: [
+      { id: 'q0_f0', type: 'text', options: [] },
+      { id: 'q0_f1', type: 'text', options: [] },
+      { id: 'q0_f2', type: 'text', options: [] },
+    ],
+  }];
+  const resPlain = matchQuestions(plain, entries);
+  assert.equal(resPlain.unmatched.length, 0);
+  assert.deepEqual(resPlain.matched, [{
+    id: 'q0',
+    fields: [
+      { id: 'q0_f0', values: ['Мотивационной'] },
+      { id: 'q0_f1', values: ['Исполнительской'] },
+      { id: 'q0_f2', values: ['Ориентировочной'] },
+    ],
+  }]);
+
+  // 3. When only one of several unsplit text fields exists in the bank, never duplicate it to all fields.
+  const partialEntries = [entries[2]];
+  const resPartial = matchQuestions(plain, partialEntries);
+  assert.equal(resPartial.matched.length, 0);
+  assert.deepEqual(resPartial.unmatched[0].fields.map(f => f.id), ['q0_f0', 'q0_f1', 'q0_f2']);
+
+  // 4. Per-field prompt resolves each field directly regardless of question.text ordering.
+  const withPrompts = [{
+    id: 'q0',
+    text: 'Общий заголовок теста',
+    fields: [
+      { id: 'q0_f0', type: 'text', prompt: 'Незнание норм и способов обеспечения безопасности является нарушением __________ части действий человека', options: [] },
+      { id: 'q0_f1', type: 'text', prompt: 'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека', options: [] },
+    ],
+  }];
+  const resPrompts = matchQuestions(withPrompts, entries);
+  assert.equal(resPrompts.unmatched.length, 0);
+  assert.deepEqual(resPrompts.matched, [{
+    id: 'q0',
+    fields: [
+      { id: 'q0_f0', values: ['Ориентировочной'] },
+      { id: 'q0_f1', values: ['Мотивационной'] },
+    ],
+  }]);
+});
+
+test('matchQuestions rejects conflicting bank answers for identical situational prompts but allows case-only duplicates', () => {
+  const entries = [
+    { question: 'Какие виды ущерба принесло данное опасное явление?', answers: ['экономический ущерб', 'ущерб здоровью'] },
+    { question: 'Какие виды ущерба принесло данное опасное явление?', answers: ['экономический ущерб', 'экологический ущерб', 'социальный ущерб', 'ущерб здоровью'] },
+    { question: 'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека', answers: ['мотивационной'] },
+    { question: 'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека.', answers: ['Мотивационной'] },
+  ];
+  const questions = [{
+    id: 'q0',
+    text: 'Ситуация в Пекине',
+    fields: [
+      {
+        id: 'q0_f0',
+        type: 'checkbox',
+        prompt: '6. Какие виды ущерба принесло данное опасное явление:',
+        options: [
+          { value: 'o0', text: 'экономический ущерб' },
+          { value: 'o1', text: 'экологический ущерб' },
+          { value: 'o2', text: 'социальный ущерб' },
+          { value: 'o3', text: 'ущерб здоровью' },
+          { value: 'o4', text: 'психические заболевания' },
+        ],
+      },
+      {
+        id: 'q0_f1',
+        type: 'text',
+        prompt: 'Недооценка опасности, склонность к риску связана с нарушением __________ части действий человека',
+        options: [],
+      },
+    ],
+  }];
+  const { matched, unmatched } = matchQuestions(questions, entries);
+  assert.deepEqual(matched, [{ id: 'q0', fields: [{ id: 'q0_f1', values: ['мотивационной'] }] }]);
+  assert.equal(unmatched.length, 1);
+  assert.deepEqual(unmatched[0].fields.map(f => f.id), ['q0_f0']);
+});
+
 test('courseKey unifies OpenEdu hosts for the same course', () => {
   const a = courseKey('https://apps.openedu.ru/learning/course/course-v1:urfu+LIFE+spring_2026/block-v1:urfu+LIFE+spring_2026+type@vertical+block@123');
   const b = courseKey('https://courses.openedu.ru/courses/course-v1:urfu+LIFE+spring_2026/courseware/1/2/');
