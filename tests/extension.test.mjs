@@ -228,7 +228,7 @@ async function background(options={}){
   const navigation=await fs.readFile(new URL('navigation.js',root),'utf8');
   sandbox.importScripts=filename=>{assert.equal(filename,'navigation.js');vm.runInContext(navigation,sandbox);};
   vm.createContext(sandbox);vm.runInContext(await fs.readFile(new URL('background.js',root),'utf8'),sandbox);
-  return {session,onRemoved,requests:()=>requests,send:(m,sender)=>new Promise(resolve=>listener(m,sender,resolve))};
+  return {session,local,onRemoved,requests:()=>requests,send:(m,sender)=>new Promise(resolve=>listener(m,sender,resolve))};
 }
 const content={tab:{id:3},frameId:0,url:'https://elearn.urfu.ru/mod/quiz/attempt.php?id=1'};
 const popup={url:'chrome-extension://'+'a'.repeat(32)+'/popup.html'};
@@ -409,6 +409,33 @@ test('a standard public quiz sends a provider-bound job only on a granted site',
   assert.equal((await b.send(message,sender)).data.id,'test-job');
   assert.equal(request.generic,true);
   assert.equal(request.providerId,'ab'.repeat(18));
+});
+
+test('RETRY sends the currently selected providerId to the bridge',async()=>{
+  const origin='https://quiz.example', url=origin+'/assessments/unit-retry';
+  const scripts=[];
+  const newProviderId='12345678-1234-1234-1234-1234567890ab';
+  let retryBody=null;
+  const b=await background({tabURL:url,local:{playerOrigins:[origin+'/*']},scripting:{
+    async getRegisteredContentScripts({ids}){return scripts.filter(script=>ids.includes(script.id));},
+    async registerContentScripts(items){scripts.push(...items);},
+    async executeScript(){}
+  },async sendMessage(){return {received:true};},respond(target,args){
+    if(target.endsWith('/jobs'))return {id:'retry-job',providerName:'Old Model'};
+    if(target.endsWith('/jobs/retry-job/retry')){
+      retryBody=JSON.parse(args.body);
+      return {id:'retry-job',providerId:retryBody.providerId,providerName:'New Model',status:'queued'};
+    }
+  }});
+  assert.equal((await b.send({type:'START',tabId:3,siteURL:url},popup)).data.running,true);
+  assert.equal((await b.send({type:'CREATE',kind:'answers',fingerprint:'test',page:{url,title:'Quiz',questions:[]}},{...content,url})).data.id,'retry-job');
+  b.local.providerId=newProviderId;
+  const retried=await b.send({type:'RETRY',tabId:3},popup);
+  assert.equal(retried.error,undefined);
+  assert.deepEqual(retryBody,{providerId:newProviderId});
+  assert.equal(retried.data.running,true);
+  assert.equal(retried.data.applied,false);
+  assert.match(retried.data.message,/New Model/);
 });
 
 test('Practicum lessons connect using the built-in script and send answer-only jobs',async()=>{

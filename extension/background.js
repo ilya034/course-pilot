@@ -378,8 +378,10 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
         return writeState(id,{running:true,runGeneration:crypto.randomUUID(),message:'Повтор локальной расшифровки сохранённого аудио'});
       }
       if (!state.jobId) throw Error('Нет задания для повтора');
-      await bridge(`/jobs/${encodeURIComponent(state.jobId)}/retry`,'POST',{});
-      return writeState(id,{running:true,edxAwaitingGradeJob:null,message:'Повтор задания'});
+      const {providerId}=await chrome.storage.local.get('providerId');
+      const validProviderId=/^[a-f0-9-]{36}$/.test(providerId||'')?providerId:undefined;
+      const job=await bridge(`/jobs/${encodeURIComponent(state.jobId)}/retry`,'POST',{...(validProviderId?{providerId:validProviderId}:{})});
+      return writeState(id,{running:true,applied:false,edxAwaitingGradeJob:null,message:'Повтор задания: '+(job.providerName||'выбранная нейросеть')});
     }
     const state = await readState(id);
     if (!state.running || state.origin !== new URL(playerFrame?sender.tab.url:sender.url).origin) throw Error('Автоматизация на паузе или переход на другой сайт');

@@ -235,3 +235,78 @@ test('LLM requests and raw responses are saved to job files and llm.log.jsonl wi
     assert.deepEqual(lines[1].result.answers,response.answers);
   }finally{await bridge.close();}
 });
+
+test('retrying a job picks up a newly selected provider and bypasses previous provider rate limit',async t=>{
+  const dataDir=await workspace(t);
+  const extensionId='d'.repeat(32);
+  let clock=1000000;
+  const called=[];
+  const bridge=await createBridge({dataDir,extensionId,pollMs:999999,now:()=>clock,
+    providerRunner:async({dir,provider,job})=>{
+      called.push({providerId:provider.id,name:provider.name,threadId:job.threadId||null});
+      if(provider.name==='Model A')return {code:1,text:'usage limit reached; retry-after: 7200'};
+      await fs.writeFile(path.join(dir,'result.json'),JSON.stringify(response));
+      return {code:0,text:''};
+    }
+  });
+  const port=await bridge.listen(0);
+  try{
+    const api=async(route,body)=>{
+      const request=await fetch('http://127.0.0.1:'+port+route,{
+        method:body!==undefined?'POST':'GET',headers:{Authorization:'Bearer '+bridge.config.token,'Content-Type':'application/json'},
+        body:body!==undefined?JSON.stringify(body):undefined
+      });
+      return {status:request.status,value:await request.json()};
+    };
+    const modelA=(await api('/providers',{
+      type:'openai-compatible',name:'Model A',model:'model-a',endpoint:'http://127.0.0.1:11434/v1',apiKey:'key-a'
+    })).value;
+    const modelB=(await api('/providers',{
+      type:'openai-compatible',name:'Model B',model:'model-b',endpoint:'http://127.0.0.1:11434/v1',apiKey:'key-b'
+    })).value;
+    const page={url:'https://school.example/quiz/retry-provider',title:'Quiz',context:'',
+      questions:[{id:'q1',text:'Question?',fields:[{id:'f1',type:'text',options:[]}]}]};
+    const created=(await api('/jobs',{idempotencyKey:'retry-switch',generic:true,kind:'answers',providerId:modelA.id,page})).value;
+    for(let i=0;i<50;i++){
+      const current=(await api('/jobs/'+created.id)).value;
+      if(current.status==='waiting_limit')break;
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    const job=bridge.jobs.get(created.id);
+    assert.equal(job.status,'waiting_limit');
+    job.threadId='old-thread';
+
+    // Retrying with the same provider keeps waiting_limit and threadId.
+    const sameRetry=await api('/jobs/'+created.id+'/retry',{providerId:modelA.id});
+    assert.equal(sameRetry.status,200);
+    assert.equal(sameRetry.value.status,'waiting_limit');
+    assert.equal(job.threadId,'old-thread');
+    await bridge.tick();
+    assert.equal(called.length,1);
+
+    // Invalid or unknown provider is rejected.
+    assert.equal((await api('/jobs/'+created.id+'/retry',{providerId:'not-a-uuid'})).status,400);
+    assert.equal((await api('/jobs/'+created.id+'/retry',{providerId:'00000000-0000-0000-0000-000000000000'})).status,400);
+
+    // Switching to Model B queues immediately, clears threadId, and runs on Model B.
+    const switched=await api('/jobs/'+created.id+'/retry',{providerId:modelB.id});
+    assert.equal(switched.status,200);
+    assert.equal(switched.value.providerId,modelB.id);
+    assert.equal(switched.value.providerName,'Model B');
+    assert.equal(switched.value.status,'queued');
+    assert.equal(switched.value.nextRun,null);
+    for(let i=0;i<50;i++){
+      const current=(await api('/jobs/'+created.id)).value;
+      if(current.status==='ready')break;
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    const done=(await api('/jobs/'+created.id)).value;
+    assert.equal(done.status,'ready');
+    assert.equal(done.providerId,modelB.id);
+    assert.equal(done.providerName,'Model B');
+    assert.deepEqual(called,[
+      {providerId:modelA.id,name:'Model A',threadId:null},
+      {providerId:modelB.id,name:'Model B',threadId:null}
+    ]);
+  }finally{await bridge.close();}
+});

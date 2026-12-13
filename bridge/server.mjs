@@ -572,13 +572,40 @@ export async function createBridge(options = {}) {
       const job = match && jobs.get(match[1]);
       if (!job) return send(res, 404, { error: 'Not found' });
       if (req.method === 'POST' && ['cancel', 'retry'].includes(match[2])) {
+        const rawBody = match[2] === 'retry' ? (await readBody(4096)).toString('utf8').trim() : '';
+        const body = rawBody ? JSON.parse(rawBody) : {};
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid retry request');
         await mutate(async () => {
           if (match[2] === 'cancel') { if (!terminal.has(job.status)) { job.status = 'cancelled'; job.message = 'Отменено пользователем'; active?.id === job.id && active.controller.abort(); } }
           else {
             if (active?.id === job.id) throw new Error('Wait for the previous process to stop before retrying');
             if (!['error', 'needs_input', 'blocked', 'waiting_limit', 'cancelled'].includes(job.status)) throw new Error('Cannot retry this job');
-            // Rate-limit retry remains scheduled; manual retry never bypasses its wait.
-            if (job.status !== 'waiting_limit') { job.status = 'queued'; job.nextRun = null; job.message = 'Повтор в очереди'; delete job.remoteTaskId; }
+            const prevProviderId = job.request.providerId;
+            let providerChanged = false;
+            if (body.providerId !== undefined) {
+              if (typeof body.providerId !== 'string' || !/^[a-f0-9-]{36}$/.test(body.providerId)) throw new Error('Некорректный профиль модели.');
+              const nextProvider = providers.find(item => item.id === body.providerId);
+              if (!nextProvider) throw new Error('Выбранный профиль нейросети не найден.');
+              providerChanged = nextProvider.id !== prevProviderId;
+              if (job.providerName === 'База ответов' && !job.bankAnswers && job.result?.answers?.length) {
+                job.bankAnswers = job.result.answers;
+              }
+              job.request.providerId = nextProvider.id;
+              job.providerName = nextProvider.name;
+              if (providerChanged) {
+                delete job.threadId;
+                delete job.remoteTaskId;
+                delete job.limitAttempts;
+              }
+            } else if (prevProviderId) {
+              const existingProvider = providers.find(item => item.id === prevProviderId);
+              if (!existingProvider) throw new Error('Профиль задания удалён. Выберите нейросеть и нажмите «Повторить задание».');
+              job.providerName = existingProvider.name;
+            } else if (job.providerName === 'База ответов') {
+              throw new Error('Выберите нейросеть для повтора задания.');
+            }
+            // Rate-limit retry remains scheduled for the same provider; switching providers runs immediately.
+            if (job.status !== 'waiting_limit' || providerChanged) { job.status = 'queued'; job.nextRun = null; job.message = 'Повтор в очереди'; delete job.remoteTaskId; }
           }
           await save(job);
         });
