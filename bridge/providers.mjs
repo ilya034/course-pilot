@@ -130,7 +130,7 @@ async function writeTextFiles(result,job,dir,signal) {
   return {...result,files};
 }
 
-async function readJson(response) {
+async function readText(response) {
   let length=0;
   const chunks=[];
   for await (const chunk of response.body || []) {
@@ -138,7 +138,10 @@ async function readJson(response) {
     if (length>maxOutput) throw Error('Ответ модели превышает допустимый размер.');
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks).toString('utf8');
+}
+async function readJson(response) {
+  return JSON.parse(await readText(response));
 }
 
 async function argonReply({provider,prompt,job,signal,onRemoteTask,fetcher}) {
@@ -187,8 +190,9 @@ async function argonReply({provider,prompt,job,signal,onRemoteTask,fetcher}) {
 export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onRemoteTask,
   fetcher=fetch,execute=command}) {
   const {type,model}=provider;
-  let reply;
+  let reply, rawResponse='';
   try {
+    if (dir) await fs.writeFile(path.join(dir,'prompt.txt'),String(prompt??'')).catch(()=>{});
     if (type==='claude') {
       const schema=JSON.parse(await fs.readFile(schemaPath,'utf8'));
       if (job.request.kind==='artifact') schema.properties.files.items={
@@ -199,6 +203,7 @@ export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onR
         '-p','--safe-mode','--tools','','--strict-mcp-config','--no-session-persistence',
         '--output-format','json','--json-schema',JSON.stringify(schema),...(model?['--model',model]:[])
       ],{dir,signal,input:prompt});
+      rawResponse=[run.stdout,run.stderr].filter(Boolean).join('\n--- stderr ---\n');
       if (run.code!==0) throw Error(run.stderr||run.stdout||'Claude Code завершился с ошибкой.');
       const result=JSON.parse(run.stdout);
       if (result.is_error) throw Error(result.result||'Ошибка Claude Code.');
@@ -208,6 +213,7 @@ export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onR
         '--input-format','stream-json','--output-format','stream-json','--disable-slash-commands',
         '--mode','plan','--sandbox',...(model?['--model',model]:[])
       ],{dir,signal,input:JSON.stringify({event:'user',message:{content:prompt}})+'\n'});
+      rawResponse=[run.stdout,run.stderr].filter(Boolean).join('\n--- stderr ---\n');
       if (run.code!==0) throw Error(run.stderr||'Antigravity CLI завершился с ошибкой.');
       const result=run.stdout.split(/\r?\n/).flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}})
         .find(item=>item.event==='result')?.result;
@@ -215,24 +221,34 @@ export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onR
       reply=result.response;
     } else if (type==='gemini-browser') {
       reply=await argonReply({provider,prompt,job,signal,onRemoteTask,fetcher});
+      rawResponse=typeof reply==='string'?reply:JSON.stringify(reply,null,2);
     } else if(type==='mcp'){
       reply=await mcpReply({...provider,prompt,signal,fetcher});
+      rawResponse=typeof reply==='string'?reply:JSON.stringify(reply,null,2);
     } else if (type==='openai-compatible') {
       const response=await fetcher(provider.endpoint,{
         method:'POST',headers:{'Content-Type':'application/json',...(provider.apiKey?{Authorization:'Bearer '+provider.apiKey}:{})},
         body:JSON.stringify({model,messages:[{role:'user',content:prompt}],stream:false}),
         redirect:'error',signal
       });
-      if (!response.ok) throw Error('API вернул HTTP '+response.status+'.');
-      reply=(await readJson(response)).choices?.[0]?.message?.content;
+      const bodyText=await readText(response).catch(()=>'');
+      if (!response.ok) {
+        rawResponse='HTTP '+response.status+(bodyText?'\n'+bodyText:'');
+        throw Error('API вернул HTTP '+response.status+'.');
+      }
+      rawResponse=bodyText;
+      reply=JSON.parse(bodyText).choices?.[0]?.message?.content;
+      if (typeof reply==='string') rawResponse=reply;
     } else throw Error('Неизвестный тип подключения.');
     signal.throwIfAborted();
     if (reply===undefined) throw Error('Провайдер не вернул текст ответа.');
     const result=await writeTextFiles(parseResult(reply),job,dir,signal);
     await fs.writeFile(path.join(dir,'result.json'),JSON.stringify(result));
-    return {code:0,text:''};
+    return {code:0,text:'',rawResponse};
   } catch (error) {
     if (signal.aborted) throw signal.reason;
-    return {code:1,text:String(error.message).slice(0,1000)};
+    return {code:1,text:String(error.message).slice(0,1000),rawResponse};
+  } finally {
+    if (dir && rawResponse) await fs.writeFile(path.join(dir,'raw-response.txt'),rawResponse).catch(()=>{});
   }
 }

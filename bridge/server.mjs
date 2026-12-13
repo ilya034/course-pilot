@@ -343,10 +343,30 @@ export async function createBridge(options = {}) {
         const args={dir,job:llmJob,schemaPath,signal:controller.signal,proxy,
           useSystemRoute:provider.type==='codex'&&codexUseSystemRoute&&!proxy,
           onThread:async id=>{job.threadId=id;await save(job);}};
+        const prompt=provider.type==='codex'?promptFor(llmJob):promptFor(llmJob,{textOnly:true});
+        await fs.writeFile(path.join(dir,'prompt.txt'),prompt).catch(()=>{});
+        const startedAt=now();
         const run=options.runner?await options.runner(args):provider.type==='codex'
           ? await codexRunner({...args,job:{...llmJob,providerModel:provider.model}})
-          : await (options.providerRunner||runProvider)({...args,provider,prompt:promptFor(llmJob,{textOnly:true}),
+          : await (options.providerRunner||runProvider)({...args,provider,prompt,
             onRemoteTask:async id=>{job.remoteTaskId=id;await save(job);}});
+        const durationMs=Math.max(0,now()-startedAt);
+        let parsedResult=null;
+        if(run.code===0){
+          try{parsedResult=JSON.parse(await fs.readFile(path.join(dir,'result.json'),'utf8'));}catch{}
+        }
+        await fs.appendFile(path.join(dataDir,'llm.log.jsonl'),JSON.stringify({
+          at:new Date(now()).toISOString(),
+          jobId:job.id,
+          attempt:job.attempts,
+          provider:publicProvider(provider),
+          durationMs,
+          ok:run.code===0,
+          ...(run.code!==0?{error:String(run.text||'').slice(0,1000)}:{}),
+          prompt,
+          rawResponse:String(run.rawResponse??run.text??'').slice(0,200000),
+          ...(parsedResult?{result:parsedResult}:{}),
+        })+'\n').catch(()=>{});
         if(controller.signal.aborted && job.status!=='cancelled' && !stopping)throw controller.signal.reason;
         if (job.status === 'cancelled' || stopping) return;
         await fs.writeFile(path.join(dir, 'last-run.log'), (run.text || '').slice(-100000));

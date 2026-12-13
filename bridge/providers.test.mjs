@@ -179,3 +179,59 @@ test('providers can be updated in place while keeping type and existing secret w
     assert.equal(persisted[0].apiKey,'secret-1');
   }finally{await bridge.close();}
 });
+
+test('LLM requests and raw responses are saved to job files and llm.log.jsonl without secrets',async t=>{
+  const dataDir=await workspace(t);
+  const extensionId='c'.repeat(32);
+  let callCount=0;
+  const bridge=await createBridge({dataDir,extensionId,pollMs:999999,
+    providerRunner:args=>runProvider({...args,fetcher:async()=>{
+      callCount++;
+      if(callCount===1)return new Response('upstream bad gateway',{status:502});
+      return Response.json({choices:[{message:{content:'<think>ok</think>\n'+JSON.stringify(response)}}]});
+    }})
+  });
+  const port=await bridge.listen(0);
+  try{
+    const api=async(route,body)=>{
+      const request=await fetch('http://127.0.0.1:'+port+route,{
+        method:body?'POST':'GET',headers:{Authorization:'Bearer '+bridge.config.token,'Content-Type':'application/json'},
+        body:body?JSON.stringify(body):undefined
+      });
+      return {status:request.status,value:await request.json()};
+    };
+    const provider=(await api('/providers',{
+      type:'openai-compatible',name:'Log Model',model:'qwen3',endpoint:'http://127.0.0.1:11434/v1',apiKey:'super-secret-key'
+    })).value;
+    const waitTerminal=async id=>{
+      for(let i=0;i<50;i++){
+        const current=(await api('/jobs/'+id)).value;
+        if(['ready','error','needs_input'].includes(current.status))return current;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      throw Error('Timed out waiting for job');
+    };
+    const page={url:'https://school.example/quiz/1',title:'Quiz',context:'',
+      questions:[{id:'q1',text:'Question?',fields:[{id:'f1',type:'text',options:[]}]}]};
+    const failedJob=(await api('/jobs',{idempotencyKey:'log-fail',generic:true,kind:'answers',providerId:provider.id,page})).value;
+    assert.equal((await waitTerminal(failedJob.id)).status,'error');
+    const failedDir=path.join(dataDir,'jobs',failedJob.id);
+    assert.match(await fs.readFile(path.join(failedDir,'prompt.txt'),'utf8'),/Question\?/);
+    assert.match(await fs.readFile(path.join(failedDir,'raw-response.txt'),'utf8'),/HTTP 502\nupstream bad gateway/);
+
+    const okJob=(await api('/jobs',{idempotencyKey:'log-ok',generic:true,kind:'answers',providerId:provider.id,page})).value;
+    assert.equal((await waitTerminal(okJob.id)).status,'ready');
+    const okDir=path.join(dataDir,'jobs',okJob.id);
+    assert.match(await fs.readFile(path.join(okDir,'raw-response.txt'),'utf8'),/<think>ok<\/think>/);
+
+    const logText=await fs.readFile(path.join(dataDir,'llm.log.jsonl'),'utf8');
+    assert.doesNotMatch(logText,/super-secret-key/);
+    const lines=logText.trim().split('\n').map(line=>JSON.parse(line));
+    assert.equal(lines.length,2);
+    assert.equal(lines[0].ok,false);
+    assert.match(lines[0].rawResponse,/upstream bad gateway/);
+    assert.equal(lines[1].ok,true);
+    assert.equal(lines[1].provider.name,'Log Model');
+    assert.deepEqual(lines[1].result.answers,response.answers);
+  }finally{await bridge.close();}
+});
