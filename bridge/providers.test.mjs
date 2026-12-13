@@ -6,6 +6,7 @@ import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {createBridge} from './server.mjs';
 import {providerProfile,publicProvider,runProvider} from './providers.mjs';
+import {openMcpTools,parseCommandLine} from './mcp-tools.mjs';
 
 const schemaPath=fileURLToPath(new URL('./schema.json',import.meta.url));
 const response={status:'ready',message:'Готово',answers:[{id:'q1',fields:[{id:'f1',values:['A']}]}],files:[]};
@@ -308,5 +309,167 @@ test('retrying a job picks up a newly selected provider and bypasses previous pr
       {providerId:modelA.id,name:'Model A',threadId:null},
       {providerId:modelB.id,name:'Model B',threadId:null}
     ]);
+  }finally{await bridge.close();}
+});
+
+test('openMcpTools supports stdio MCP servers, tool filtering, and tool calls',async t=>{
+  assert.deepEqual(parseCommandLine('node "my script.js" --flag=\'a b\''),{
+    executable:'node',args:['my script.js','--flag=a b']
+  });
+  assert.throws(()=>parseCommandLine('node "unterminated'),/кавычка/);
+
+  const dir=await workspace(t);
+  const serverScript=path.join(dir,'fake-mcp.mjs');
+  await fs.writeFile(serverScript,`
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:msg.id, result:{ protocolVersion:'2025-11-25', capabilities:{ tools:{} } } }) + '\\n');
+      } else if (msg.method === 'tools/list') {
+        process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:msg.id, result:{ tools:[
+          { name:'web_search', description:'Search web', inputSchema:{ type:'object', properties:{ query:{ type:'string' } }, required:['query'] } },
+          { name:'weather', description:'Weather', inputSchema:{ type:'object', properties:{} } }
+        ] } }) + '\\n');
+      } else if (msg.method === 'tools/call') {
+        process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:msg.id, result:{ content:[{ type:'text', text:'found:' + msg.params.arguments.query }] } }) + '\\n');
+      }
+    });
+  `);
+  const session=await openMcpTools(`"${process.execPath}" "${serverScript}"`,{allowedTools:['web_search']});
+  try{
+    assert.deepEqual(session.tools.map(item=>item.name),['web_search']);
+    assert.equal(session.openAiTools[0].function.name,'web_search');
+    assert.equal(await session.callTool('web_search',{query:'ст 47 ДУ'}),'found:ст 47 ДУ');
+    assert.match(await session.callTool('weather',{}),/disallowed tool/);
+  }finally{
+    await session.close();
+  }
+});
+
+test('openai-compatible provider runs MCP tool-calling loop and logs trace',async t=>{
+  const dir=await workspace(t);
+  const provider=providerProfile({
+    type:'openai-compatible',name:'Local Search',model:'qwen4',endpoint:'http://192.168.1.10:8095/v1',
+    mcpTools:'http://127.0.0.1:9999/mcp',mcpToolNames:'web_search, web_fetch'
+  });
+  assert.equal(provider.mcpTools,'http://127.0.0.1:9999/mcp');
+  assert.equal(provider.mcpToolNames,'web_search, web_fetch');
+
+  let turn=0;
+  const seenRequests=[];
+  const run=await runProvider({
+    provider,prompt:'Solve',dir,job:{request:{kind:'answers'}},schemaPath,
+    signal:AbortSignal.timeout(5000),
+    mcpToolsOpener:async(spec,{allowedTools})=>{
+      assert.equal(spec,'http://127.0.0.1:9999/mcp');
+      assert.deepEqual(allowedTools,['web_search','web_fetch']);
+      return {
+        tools:[{name:'web_search'}],
+        openAiTools:[{type:'function',function:{name:'web_search',description:'Search',parameters:{type:'object',properties:{q:{type:'string'}}}}}],
+        async callTool(name,args){return `result for ${name}:${args.q}`;},
+        async close(){}
+      };
+    },
+    fetcher:async(_url,init)=>{
+      const body=JSON.parse(init.body);
+      seenRequests.push(body);
+      turn++;
+      if(turn===1){
+        return new Response(JSON.stringify({
+          choices:[{message:{role:'assistant',content:null,tool_calls:[
+            {id:'call_1',type:'function',function:{name:'web_search',arguments:'{"q":"ДУ ст 47"}'}}
+          ]}}]
+        }),{status:200});
+      }
+      return new Response(JSON.stringify({
+        choices:[{message:{role:'assistant',content:'<think>verified</think>\n'+JSON.stringify(response)}}]
+      }),{status:200});
+    }
+  });
+  assert.equal(run.code,0);
+  assert.equal(seenRequests.length,2);
+  assert.equal(seenRequests[0].tools[0].function.name,'web_search');
+  assert.equal(seenRequests[1].messages.at(-1).role,'tool');
+  assert.match(seenRequests[1].messages.at(-1).content,/result for web_search:ДУ ст 47/);
+  assert.match(await fs.readFile(path.join(dir,'raw-response.txt'),'utf8'),/\[tool web_search\]/);
+});
+
+test('fallback provider completes unanswered fields and respects tool prompt modes',async t=>{
+  const dataDir=await workspace(t);
+  const extensionId='e'.repeat(32);
+  const calls=[];
+  const bridge=await createBridge({dataDir,extensionId,pollMs:999999,
+    providerRunner:async({dir,provider,job,prompt})=>{
+      calls.push({name:provider.name,qIds:job.request.page.questions.map(q=>q.id),prompt});
+      if(provider.name==='Local'){
+        await fs.writeFile(path.join(dir,'result.json'),JSON.stringify({
+          status:'needs_input',message:'Не уверен в q2',
+          answers:[{id:'q1',fields:[{id:'f1',values:['A']}]}],files:[]
+        }));
+      }else{
+        await fs.writeFile(path.join(dir,'result.json'),JSON.stringify({
+          status:'ready',message:'Готово',
+          answers:[{id:'q2',fields:[{id:'f2',values:['B']}]}],files:[]
+        }));
+      }
+      return {code:0,text:''};
+    }
+  });
+  const port=await bridge.listen(0);
+  try{
+    const api=async(route,body)=>{
+      const request=await fetch('http://127.0.0.1:'+port+route,{
+        method:body!==undefined?'POST':'GET',headers:{Authorization:'Bearer '+bridge.config.token,'Content-Type':'application/json'},
+        body:body!==undefined?JSON.stringify(body):undefined
+      });
+      return {status:request.status,value:await request.json()};
+    };
+    const fb=(await api('/providers',{
+      type:'antigravity',name:'Hydrogen',model:'gemini-4-hydrogen-medium',webSearch:true
+    })).value;
+    assert.equal(fb.webSearch,true);
+
+    const primary=(await api('/providers',{
+      type:'openai-compatible',name:'Local',model:'qwen4',endpoint:'http://127.0.0.1:8095/v1',
+      mcpTools:'http://127.0.0.1:9999/mcp',fallbackProviderId:fb.id
+    })).value;
+    assert.equal(primary.fallbackProviderId,fb.id);
+
+    // Self-fallback is rejected on update.
+    const selfErr=await api('/providers/'+primary.id+'/update',{
+      name:'Local',model:'qwen4',endpoint:'http://127.0.0.1:8095/v1',fallbackProviderId:primary.id
+    });
+    assert.equal(selfErr.status,400);
+
+    const page={url:'https://school.example/quiz/fb',title:'Quiz',context:'',questions:[
+      {id:'q1',text:'Q1?',fields:[{id:'f1',type:'text',options:[]}]},
+      {id:'q2',text:'Q2?',fields:[{id:'f2',type:'text',options:[]}]}
+    ]};
+    const created=(await api('/jobs',{idempotencyKey:'fb-1',generic:true,kind:'answers',providerId:primary.id,page})).value;
+    let done;
+    for(let i=0;i<50;i++){
+      done=(await api('/jobs/'+created.id)).value;
+      if(done.status==='ready')break;
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    assert.equal(done.status,'ready');
+    assert.equal(done.message,'Local (1) + Hydrogen (1)');
+    assert.deepEqual(done.result.answers,[
+      {id:'q1',fields:[{id:'f1',values:['A']}]},
+      {id:'q2',fields:[{id:'f2',values:['B']}]}
+    ]);
+    assert.equal(calls.length,2);
+    assert.deepEqual(calls[0].qIds,['q1','q2']);
+    assert.match(calls[0].prompt,/available tools \(such as web search\)/);
+    assert.deepEqual(calls[1].qIds,['q2']);
+    assert.match(calls[1].prompt,/search_web, read_url_content/);
+
+    // Removing fallback profile clears dangling fallbackProviderId on primary.
+    assert.equal((await api('/providers/'+fb.id+'/remove',{})).status,200);
+    const after=(await api('/providers')).value.providers;
+    assert.equal(after.length,1);
+    assert.equal(after[0].fallbackProviderId,undefined);
   }finally{await bridge.close();}
 });

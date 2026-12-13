@@ -26,13 +26,19 @@
   </div>
   <div id="apiFields" hidden>
     <label>Адрес API<input id="providerEndpoint" type="url" placeholder="https://example.com/v1"></label>
+    <label>MCP-инструменты (команда stdio или URL, необязательно)<input id="providerMcpTools" maxlength="500" placeholder="Команда запуска или http(s)://..."></label>
+    <label>Фильтр инструментов MCP (через запятую, необязательно)<input id="providerMcpToolNames" maxlength="300" placeholder="Например: web_search, web_fetch"></label>
   </div>
   <label id="modelOverride">Идентификатор модели<input id="providerModel" maxlength="160" placeholder="По умолчанию в подключённом сервисе"></label>
+  <div id="antigravityFields" hidden>
+    <label><input type="checkbox" id="providerWebSearch"> Разрешить веб-поиск (search_web)</label>
+  </div>
   <div id="argonFields" hidden>
     <label>Аккаунт Gemini<select id="providerAccount"><option value="0">1</option><option value="1">2</option><option value="2">3</option></select></label>
     <label>Путь к config.json Argon Bridge<input id="providerConfig" placeholder="По умолчанию ArgonBridge\config.json в профиле Windows"></label>
   </div>
   <label id="apiKeyField">Токен моста или ключ API (если требуется)<input id="providerKey" type="password" autocomplete="off"></label>
+  <label id="fallbackField" hidden>Резервная модель (для пропущенных вопросов)<select id="providerFallback"><option value="">Нет</option></select></label>
   <div class="buttons"><button id="saveProvider" type="submit">Сохранить профиль</button><button id="closeProvider" type="button">Отмена</button></div>
 </form>
 <section id="banksSection">

@@ -11,6 +11,22 @@ async function checkBridge(){
   }
   catch(e){$('connection').textContent=e.message;}
 }
+function updateProviderStatus(){
+  if(!providersList.length){
+    $('providerStatus').textContent='Необязательно, если подключена база ответов (ненайденные вопросы будут пропущены).';
+    return;
+  }
+  const selected=providersList.find(profile=>profile.id===$('provider').value);
+  if(!selected){$('providerStatus').textContent='';return;}
+  const tags=[];
+  if(selected.mcpTools)tags.push('MCP-инструменты'+(selected.mcpToolNames?' ('+selected.mcpToolNames+')':''));
+  if(selected.webSearch)tags.push('веб-поиск');
+  if(selected.fallbackProviderId){
+    const fb=providersList.find(p=>p.id===selected.fallbackProviderId);
+    if(fb)tags.push('резерв: '+fb.name);
+  }
+  $('providerStatus').textContent=tags.join(' · ');
+}
 async function loadProviders(){
   const {providerId}=await chrome.storage.local.get('providerId');
   const select=$('provider');
@@ -23,7 +39,7 @@ async function loadProviders(){
     $('editProvider').disabled=!select.value;
     $('removeProvider').disabled=!select.value;
     if(editingProviderId&&!providers.some(profile=>profile.id===editingProviderId))closeProviderForm();
-    $('providerStatus').textContent=providers.length?'':'Необязательно, если подключена база ответов (ненайденные вопросы будут пропущены).';
+    updateProviderStatus();
   }catch(e){$('providerStatus').textContent=e.message;}
 }
 function configureProviderForm(){
@@ -32,11 +48,19 @@ function configureProviderForm(){
   $('apiFields').hidden=kind!=='openai-compatible';
   $('apiKeyField').hidden=kind!=='openai-compatible'&&kind!=='mcp';
   $('modelOverride').hidden=kind==='mcp';
+  $('antigravityFields').hidden=kind!=='antigravity';
   $('argonFields').hidden=kind!=='gemini-browser';
   $('mcpEndpoint').required=kind==='mcp';
   $('providerName').required=kind==='mcp';
   $('providerModel').required=kind==='openai-compatible';
   $('providerEndpoint').required=kind==='openai-compatible';
+}
+function populateFallbackSelect(excludeId,selectedId=''){
+  const others=providersList.filter(p=>p.id!==excludeId);
+  const select=$('providerFallback');
+  select.replaceChildren(new Option('Нет',''),...others.map(p=>new Option(p.name+(p.model&&p.model!==p.name?' · '+p.model:''),p.id)));
+  select.value=others.some(p=>p.id===selectedId)?selectedId:'';
+  $('fallbackField').hidden=!others.length;
 }
 function closeProviderForm(){
   editingProviderId=null;
@@ -57,11 +81,15 @@ function openProviderForm(profile=null){
     $('providerModel').value=profile.model||'';
     $('mcpEndpoint').value=profile.type==='mcp'?(profile.endpoint||'http://127.0.0.1:17863/mcp'):'http://127.0.0.1:17863/mcp';
     $('providerEndpoint').value=profile.type==='openai-compatible'?(profile.endpoint||''):'';
+    $('providerMcpTools').value=profile.type==='openai-compatible'?(profile.mcpTools||''):'';
+    $('providerMcpToolNames').value=profile.type==='openai-compatible'?(profile.mcpToolNames||''):'';
+    $('providerWebSearch').checked=profile.type==='antigravity'&&Boolean(profile.webSearch);
     $('providerAccount').value=String(profile.account??0);
     $('providerConfig').value='';
     $('providerConfig').placeholder=profile.hasConfigFile?'Сохранён (оставьте пустым, чтобы не менять)':defaultConfigPlaceholder;
     $('providerKey').value='';
     $('providerKey').placeholder=profile.hasApiKey?'Сохранён (оставьте пустым, чтобы не менять)':'';
+    populateFallbackSelect(profile.id,profile.fallbackProviderId||'');
     $('saveProvider').textContent='Обновить профиль';
     $('providerForm').hidden=false;
     $('providerName').focus();
@@ -72,6 +100,7 @@ function openProviderForm(profile=null){
   configureProviderForm();
   $('providerConfig').placeholder=defaultConfigPlaceholder;
   $('providerKey').placeholder='';
+  populateFallbackSelect(null,'');
   $('saveProvider').textContent='Сохранить профиль';
   $('providerForm').hidden=false;
   $('providerType').focus();
@@ -82,6 +111,7 @@ function bindProviders(){
     await chrome.storage.local.set({providerId});
     $('editProvider').disabled=!providerId;
     $('removeProvider').disabled=!providerId;
+    updateProviderStatus();
     if(!$('providerForm').hidden&&editingProviderId){
       const profile=providersList.find(item=>item.id===providerId);
       if(profile)openProviderForm(profile);
@@ -103,8 +133,16 @@ function bindProviders(){
     const profile={type,name:$('providerName').value.trim()||$('providerType').selectedOptions[0].textContent};
     if(type==='mcp')Object.assign(profile,{endpoint:$('mcpEndpoint').value,apiKey:$('providerKey').value});
     else profile.model=$('providerModel').value;
-    if(type==='openai-compatible')Object.assign(profile,{endpoint:$('providerEndpoint').value,apiKey:$('providerKey').value});
+    if(type==='openai-compatible')Object.assign(profile,{
+      endpoint:$('providerEndpoint').value,
+      apiKey:$('providerKey').value,
+      mcpTools:$('providerMcpTools').value.trim(),
+      mcpToolNames:$('providerMcpToolNames').value.trim(),
+    });
+    if(type==='antigravity')profile.webSearch=$('providerWebSearch').checked;
     if(type==='gemini-browser')Object.assign(profile,{account:Number($('providerAccount').value),configFile:$('providerConfig').value.trim()});
+    const fallbackProviderId=$('providerFallback').value;
+    if(fallbackProviderId)profile.fallbackProviderId=fallbackProviderId;
     try{
       const {id}=editingProviderId
         ? await send('UPDATE_PROVIDER',{providerId:editingProviderId,profile})

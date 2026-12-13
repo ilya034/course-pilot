@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {mcpReply} from './mcp.mjs';
+import {isHttpUrl,openMcpTools,parseCommandLine} from './mcp-tools.mjs';
 
 const types = new Set(['mcp','codex', 'claude', 'antigravity', 'gemini-browser', 'openai-compatible']);
+const uuidPattern = /^[a-f0-9-]{36}$/;
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
 function isLocalHost(hostname) {
   if (loopback.has(hostname) || hostname.endsWith('.local')) return true;
@@ -51,11 +53,47 @@ export function providerProfile(input) {
     if (apiKey.length > 4096 || /[\u0000-\u0020\u007f]/.test(apiKey)) throw Error('Некорректный ключ API.');
     if (apiKey) profile.apiKey = apiKey;
   }
+  if (type === 'openai-compatible') {
+    const mcpTools = typeof input.mcpTools === 'string' ? input.mcpTools.trim() : '';
+    if (mcpTools) {
+      if (mcpTools.length > 500 || /[\u0000-\u001f\u007f]/.test(mcpTools)) throw Error('Некорректная команда или адрес MCP-инструментов.');
+      if (isHttpUrl(mcpTools)) {
+        const u = new URL(mcpTools);
+        if (!(u.protocol === 'https:' || u.protocol === 'http:' && isLocalHost(u.hostname)) || u.username || u.password || u.search || u.hash) {
+          throw Error('Укажите HTTPS-адрес или локальный HTTP-адрес MCP-сервера без ключа в URL.');
+        }
+        profile.mcpTools = u.href;
+      } else {
+        parseCommandLine(mcpTools);
+        profile.mcpTools = mcpTools;
+      }
+      const mcpToolNames = typeof input.mcpToolNames === 'string'
+        ? input.mcpToolNames.split(',').map(s => s.trim()).filter(Boolean).join(', ')
+        : '';
+      if (mcpToolNames.length > 300 || /[\u0000-\u001f\u007f]/.test(mcpToolNames)) throw Error('Некорректный список инструментов MCP.');
+      if (mcpToolNames) profile.mcpToolNames = mcpToolNames;
+    }
+  }
+  if (type === 'antigravity' && input.webSearch === true) {
+    profile.webSearch = true;
+  }
+  const fallbackProviderId = typeof input.fallbackProviderId === 'string' ? input.fallbackProviderId.trim() : '';
+  if (fallbackProviderId) {
+    if (!uuidPattern.test(fallbackProviderId)) throw Error('Некорректная резервная модель.');
+    profile.fallbackProviderId = fallbackProviderId;
+  }
   return profile;
 }
 
-export function publicProvider({id,name,type,model,account,endpoint,apiKey,configFile}) {
-  return {id,name,type,model,account,endpoint,hasApiKey:Boolean(apiKey),hasConfigFile:Boolean(configFile)};
+export function publicProvider({id,name,type,model,account,endpoint,apiKey,configFile,mcpTools,mcpToolNames,webSearch,fallbackProviderId}) {
+  return {
+    id,name,type,model,account,endpoint,
+    hasApiKey:Boolean(apiKey),hasConfigFile:Boolean(configFile),
+    ...(mcpTools?{mcpTools}:{}),
+    ...(mcpToolNames?{mcpToolNames}:{}),
+    ...(webSearch?{webSearch:true}:{}),
+    ...(fallbackProviderId?{fallbackProviderId}:{}),
+  };
 }
 
 function command(executable,args,{dir,signal,input}) {
@@ -94,7 +132,16 @@ function command(executable,args,{dir,signal,input}) {
 function parseResult(text) {
   if (typeof text !== 'string') return text;
   const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch (err) {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw err;
+  }
 }
 
 async function writeTextFiles(result,job,dir,signal) {
@@ -187,8 +234,86 @@ async function argonReply({provider,prompt,job,signal,onRemoteTask,fetcher}) {
   }
 }
 
+async function openAiReply({provider,prompt,signal,fetcher,mcpToolsOpener}) {
+  const headers = {'Content-Type':'application/json',...(provider.apiKey?{Authorization:'Bearer '+provider.apiKey}:{})};
+  const messages = [{role:'user',content:prompt}];
+  const trace = [];
+  let mcpSession = null;
+  try {
+    if (provider.mcpTools) {
+      const allowedTools = provider.mcpToolNames
+        ? provider.mcpToolNames.split(',').map(s => s.trim()).filter(Boolean)
+        : undefined;
+      mcpSession = await mcpToolsOpener(provider.mcpTools, {allowedTools, signal, fetcher});
+    }
+    const maxRounds = mcpSession ? 6 : 1;
+    for (let round = 0; round < maxRounds; round++) {
+      signal.throwIfAborted();
+      const body = {
+        model: provider.model,
+        messages,
+        stream: false,
+        temperature: 0.2,
+        ...(mcpSession ? {tools: mcpSession.openAiTools, tool_choice: 'auto'} : {}),
+      };
+      const response = await fetcher(provider.endpoint, {
+        method:'POST', headers, body: JSON.stringify(body), redirect:'error', signal
+      });
+      const bodyText = await readText(response).catch(()=>'');
+      if (!response.ok) {
+        const raw = [...trace, 'HTTP '+response.status+(bodyText?'\n'+bodyText:'')].join('\n\n');
+        const err = Error('API вернул HTTP '+response.status+'.');
+        err.rawResponse = raw;
+        throw err;
+      }
+      const data = JSON.parse(bodyText);
+      const message = data.choices?.[0]?.message;
+      const toolCalls = mcpSession && Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+      if (!toolCalls.length) {
+        const content = message?.content;
+        const raw = trace.length
+          ? [...trace, '--- final ---', typeof content === 'string' ? content : bodyText].join('\n')
+          : (typeof content === 'string' ? content : bodyText);
+        return {reply: content, rawResponse: raw};
+      }
+      messages.push({role:'assistant', content: message.content ?? null, tool_calls: toolCalls});
+      const calls = toolCalls.slice(0, 8);
+      const results = await Promise.all(calls.map(async call => {
+        const name = call.function?.name || '';
+        let args = {};
+        try { args = call.function?.arguments ? JSON.parse(call.function.arguments) : {}; } catch {}
+        const output = await mcpSession.callTool(name, args);
+        trace.push(`[tool ${name}] ${JSON.stringify(args).slice(0, 300)}\n-> ${String(output).slice(0, 400)}`);
+        return {role:'tool', tool_call_id: call.id, name, content: String(output)};
+      }));
+      messages.push(...results);
+    }
+    // Exhausted tool rounds: request final JSON without tools.
+    signal.throwIfAborted();
+    messages.push({role:'user', content:'Return the final JSON object now without calling any more tools.'});
+    const finalResp = await fetcher(provider.endpoint, {
+      method:'POST', headers,
+      body: JSON.stringify({model: provider.model, messages, stream: false, temperature: 0.2}),
+      redirect:'error', signal
+    });
+    const finalText = await readText(finalResp).catch(()=>'');
+    if (!finalResp.ok) {
+      const err = Error('API вернул HTTP '+finalResp.status+'.');
+      err.rawResponse = [...trace, 'HTTP '+finalResp.status+(finalText?'\n'+finalText:'')].join('\n');
+      throw err;
+    }
+    const content = JSON.parse(finalText).choices?.[0]?.message?.content;
+    return {
+      reply: content,
+      rawResponse: [...trace, '--- final ---', typeof content === 'string' ? content : finalText].join('\n'),
+    };
+  } finally {
+    if (mcpSession) await mcpSession.close().catch(()=>{});
+  }
+}
+
 export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onRemoteTask,
-  fetcher=fetch,execute=command}) {
+  fetcher=fetch,execute=command,mcpToolsOpener=openMcpTools}) {
   const {type,model}=provider;
   let reply, rawResponse='';
   try {
@@ -226,19 +351,9 @@ export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onR
       reply=await mcpReply({...provider,prompt,signal,fetcher});
       rawResponse=typeof reply==='string'?reply:JSON.stringify(reply,null,2);
     } else if (type==='openai-compatible') {
-      const response=await fetcher(provider.endpoint,{
-        method:'POST',headers:{'Content-Type':'application/json',...(provider.apiKey?{Authorization:'Bearer '+provider.apiKey}:{})},
-        body:JSON.stringify({model,messages:[{role:'user',content:prompt}],stream:false}),
-        redirect:'error',signal
-      });
-      const bodyText=await readText(response).catch(()=>'');
-      if (!response.ok) {
-        rawResponse='HTTP '+response.status+(bodyText?'\n'+bodyText:'');
-        throw Error('API вернул HTTP '+response.status+'.');
-      }
-      rawResponse=bodyText;
-      reply=JSON.parse(bodyText).choices?.[0]?.message?.content;
-      if (typeof reply==='string') rawResponse=reply;
+      const out=await openAiReply({provider,prompt,signal,fetcher,mcpToolsOpener});
+      reply=out.reply;
+      rawResponse=out.rawResponse;
     } else throw Error('Неизвестный тип подключения.');
     signal.throwIfAborted();
     if (reply===undefined) throw Error('Провайдер не вернул текст ответа.');
@@ -246,6 +361,7 @@ export async function runProvider({provider,prompt,dir,job,schemaPath,signal,onR
     await fs.writeFile(path.join(dir,'result.json'),JSON.stringify(result));
     return {code:0,text:'',rawResponse};
   } catch (error) {
+    if (error?.rawResponse && !rawResponse) rawResponse = error.rawResponse;
     if (signal.aborted) throw signal.reason;
     return {code:1,text:String(error.message).slice(0,1000),rawResponse};
   } finally {
