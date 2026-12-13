@@ -32,6 +32,7 @@ function configureProviderForm(){
   $('providerName').required=kind==='mcp';
   $('providerModel').required=kind==='openai-compatible';
   $('providerEndpoint').required=kind==='openai-compatible';
+  if(kind!=='mcp'){const details=$('providerForm').querySelector('details');if(details)details.open=true;}
 }
 function bindProviders(){
   $('provider').onchange=async()=>{
@@ -62,7 +63,7 @@ function bindProviders(){
       await chrome.storage.local.set({providerId:id});
       $('providerForm').reset();$('providerForm').hidden=true;
       await loadProviders();
-    }catch(error){$('providerStatus').textContent=error.message;}
+    }catch(error){$('providerStatus').textContent=error.message;$('providerStatus').scrollIntoView?.({block:'nearest'});}
     finally{button.disabled=false;}
   };
   $('removeProvider').onclick=async()=>{
@@ -72,7 +73,7 @@ function bindProviders(){
       await send('REMOVE_PROVIDER',{providerId});
       await chrome.storage.local.remove('providerId');
       await loadProviders();
-    }catch(error){$('providerStatus').textContent=error.message;}
+    }catch(error){$('providerStatus').textContent=error.message;$('providerStatus').scrollIntoView?.({block:'nearest'});}
   };
 }
 function fileToBase64(file){
@@ -188,6 +189,10 @@ async function refresh(){
 async function init(){
   const ownTab=await chrome.tabs.getCurrent?.().catch(()=>null);
   isPopup=!ownTab;
+  if(isPopup&&chrome.tabs?.create){
+    $('openTab').hidden=false;
+    $('openTab').onclick=()=>chrome.tabs.create({url:chrome.runtime.getURL(`popup.html?sourceTabId=${encodeURIComponent(tabId||'')}`)});
+  }
   const params=new URLSearchParams(location.search);
   const sourceTabId=Number(params.get('sourceTabId'))||null;
   let tab=sourceTabId?await chrome.tabs.get(sourceTabId).catch(()=>null):null;

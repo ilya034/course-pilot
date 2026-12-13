@@ -132,3 +132,13 @@ test('providers can return text deliverables but cannot choose paths outside art
   assert.equal((await run('answer.txt')).code,0);
   assert.equal(await fs.readFile(path.join(dir,'artifacts','answer.txt'),'utf8'),'test result');
 });
+
+test('openai-compatible provider accepts private LAN HTTP endpoints and strips think blocks',async t=>{
+  const dir=await workspace(t);
+  const provider=providerProfile({type:'openai-compatible',name:'Local Qwen',model:'qwen3',endpoint:'http://192.168.31.110:8095/v1'});
+  assert.equal(provider.endpoint,'http://192.168.31.110:8095/v1/chat/completions');
+  assert.throws(()=>providerProfile({type:'openai-compatible',name:'Public HTTP',model:'m',endpoint:'http://8.8.8.8:8095/v1'}));
+  const result=await runProvider({provider,dir,job:{request:{kind:'answers'}},schemaPath,signal:AbortSignal.timeout(3000),prompt:'Fixture',
+    fetcher:async()=>Response.json({choices:[{message:{content:'<think>reasoning</think>\n'+JSON.stringify(response)}}]})});
+  assert.equal(result.code,0,result.text);
+});

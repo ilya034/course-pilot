@@ -7,6 +7,14 @@ import {mcpReply} from './mcp.mjs';
 
 const types = new Set(['mcp','codex', 'claude', 'antigravity', 'gemini-browser', 'openai-compatible']);
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
+function isLocalHost(hostname) {
+  if (loopback.has(hostname) || hostname.endsWith('.local')) return true;
+  const ipv4 = hostname.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!ipv4) return false;
+  const [a, b, c, d] = ipv4.slice(1).map(Number);
+  if ([a, b, c, d].some(n => n > 255)) return false;
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+}
 const maxOutput = 2 * 1024 * 1024;
 const mimeTypes = new Map([['.txt','text/plain'],['.md','text/markdown'],['.csv','text/csv'],['.json','application/json']]);
 
@@ -32,7 +40,7 @@ export function providerProfile(input) {
   if (type === 'openai-compatible'||type==='mcp') {
     if (!model) throw Error('Укажите идентификатор модели.');
     const endpoint = new URL(input.endpoint?.trim() || '');
-    if (!(endpoint.protocol === 'https:' || endpoint.protocol === 'http:' && loopback.has(endpoint.hostname)) ||
+    if (!(endpoint.protocol === 'https:' || endpoint.protocol === 'http:' && isLocalHost(endpoint.hostname)) ||
       endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
       throw Error('Укажите HTTPS-адрес API или локальный HTTP-адрес без ключа в URL.');
     }
@@ -85,7 +93,8 @@ function command(executable,args,{dir,signal,input}) {
 
 function parseResult(text) {
   if (typeof text !== 'string') return text;
-  return JSON.parse(text.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,''));
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  return JSON.parse(cleaned);
 }
 
 async function writeTextFiles(result,job,dir,signal) {
