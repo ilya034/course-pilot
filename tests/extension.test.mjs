@@ -529,6 +529,38 @@ test('OpenEdu section navigation reads the visible unit iframe instead of the se
   assert.equal((await b.send({type:'EDX_UNIT',expectedURL:frameURL+'&recheck_access=1'},top)).data.completed,true);
   assert.deepEqual(reads,['current-frame','current-frame']);
 });
+test('OpenEdu SPA navigation uses live tab URL when sender.url still holds the initial unit',async()=>{
+  const course='test+ABC+2026';
+  const unit1='block-v1:'+course+'+type@vertical+block@unit-1';
+  const unit2='block-v1:'+course+'+type@vertical+block@unit-2';
+  const url1='https://apps.openedu.ru/learning/course/course-v1:'+course+'/'+unit1;
+  const url2='https://apps.openedu.ru/learning/course/course-v1:'+course+'/'+unit2;
+  const frame2='https://courses.openedu.ru/xblock/'+unit2+'?show_title=0';
+  const reads=[];
+  const created=[];
+  const b=await background({
+    tabURL:url2,
+    sendMessage:async(tab,message,target)=>{
+      if(message.type==='EDX_FRAME_READ')reads.push({message,target});
+      return {data:{completed:true}};
+    },
+    respond:(target,args)=>{
+      if(target.endsWith('/jobs'))created.push(JSON.parse(args.body));
+      return {id:'job-spa-2',status:'ready',providerName:'База ответов'};
+    },
+  });
+  await b.send({type:'START',tabId:3},popup);
+  await b.send({type:'EDX_FRAME_READY'},{tab:{id:3,url:url2},url:frame2,frameId:2,documentId:'unit2-doc'});
+  // Chrome keeps sender.url at url1 after history.pushState(), while sender.tab.url is url2.
+  const staleTop={tab:{id:3,url:url2},url:url1,frameId:0};
+  const unitResp=await b.send({type:'EDX_UNIT',expectedURL:frame2},staleTop);
+  assert.equal(unitResp.data.completed,true);
+  assert.equal(reads[0].target.documentId,'unit2-doc');
+  assert.equal(reads[0].message.pageURL,url2);
+  const createResp=await b.send({type:'CREATE',kind:'answers',fingerprint:'fp2',page:{url:url2,title:'T2',context:'',questions:[]}},staleTop);
+  assert.equal(createResp.data.id,'job-spa-2');
+  assert.equal(created[0].page.url,url2);
+});
 test('OpenEdu recovers an unregistered unit after reload and follows a redirect to a permitted LMS origin',async()=>{
   const unit='block-v1:test+ABC+2026+type@vertical+block@unit';
   const url='https://apps.openedu.ru/learning/course/course-v1:test+ABC+2026/'+unit;

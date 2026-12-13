@@ -265,6 +265,14 @@ chrome.tabs.onRemoved.addListener(id => {
     await disarm(id,state);
   }).finally(()=>chrome.storage.session.remove(key(id)));
 });
+function topPageURL(sender){
+  if(sender.frameId===0&&sender.tab?.url){
+    try{
+      if(new URL(sender.tab.url).origin===new URL(sender.url).origin)return sender.tab.url;
+    }catch{}
+  }
+  return sender.url;
+}
 chrome.runtime.onMessage.addListener((m,sender,reply) => {
   if(m.target==='offscreen')return;
   const audioDocument=!sender.tab&&sender.url===chrome.runtime.getURL('offscreen.html');
@@ -374,9 +382,10 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     }
     const state = await readState(id);
     if (!state.running || state.origin !== new URL(playerFrame?sender.tab.url:sender.url).origin) throw Error('Автоматизация на паузе или переход на другой сайт');
+    const senderURL=topPageURL(sender);
     if(m.type==='RETURN_URFU_COURSE'&&sender.tab&&sender.frameId===0){
       const target=canonicalActivity(m.url);
-      if(!urfuQuizURL(sender.url)||!state.externalCourseURL||state.externalCourseURL!==state.courseURL||
+      if(!urfuQuizURL(senderURL)||!state.externalCourseURL||state.externalCourseURL!==state.courseURL||
         !target?.startsWith(elearnOrigin+'/')||!(state.courseEntries||[]).some(entry=>canonicalActivity(entry.url)===target)){
         throw Error('Не удалось подтвердить следующий пункт исходного курса УрФУ');
       }
@@ -389,15 +398,27 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       return {ok:true};
     }
     if(m.type==='EDX_UNIT'&&sender.tab&&sender.frameId===0){
-      let frame=selectEdxFrame(edxFrames.get(id),sender.url,m.expectedURL);
+      let pageURL=senderURL;
+      let frame=selectEdxFrame(edxFrames.get(id),pageURL,m.expectedURL);
+      if(!frame&&chrome.tabs?.get){
+        const live=(await chrome.tabs.get(id).catch(()=>null))?.url;
+        if(live&&live!==pageURL){
+          try{
+            if(new URL(live).origin===new URL(pageURL).origin){
+              pageURL=live;
+              frame=selectEdxFrame(edxFrames.get(id),pageURL,m.expectedURL);
+            }
+          }catch{}
+        }
+      }
       if(!frame&&(!m.action||m.action==='completion')){
-        frame=await recoverEdxFrame(id,sender.url,m.expectedURL,state.runGeneration);
+        frame=await recoverEdxFrame(id,pageURL,m.expectedURL,state.runGeneration);
       }
       if(!frame)return {pending:true,reason:'frame_not_registered'};
       if(m.action==='submit'&&!(await chrome.storage.local.get('settings')).settings?.autoSubmit)throw Error('Автоотправка выключена');
       let response;
       try{
-        const request={type:'EDX_FRAME_READ',frameURL:frame.frameURL,pageURL:sender.url,
+        const request={type:'EDX_FRAME_READ',frameURL:frame.frameURL,pageURL,
           includeContext:m.includeContext,includeLecture:m.includeLecture===true,action:m.action,result:m.result,fingerprint:m.fingerprint};
         const target=frame.documentId?{documentId:frame.documentId}:{frameId:frame.frameId};
         response=await chrome.tabs.sendMessage(id,request,target);
@@ -428,7 +449,7 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       await writeState(id,{requiredOrigins:origins});return {registered:origins.every(origin=>playerOrigins.includes(origin)),origins};
     }
     if(m.type==='FRAME_PLAY'){
-      const media=state.frameMedia?.[m.key];if(!media||media.pageURL!==sender.url)throw Error('Состояние плеера устарело');
+      const media=state.frameMedia?.[m.key];if(!media||media.pageURL!==senderURL)throw Error('Состояние плеера устарело');
       const response=await chrome.tabs.sendMessage(id,{target:'course-pilot-frame',type:'FRAME_PLAY',key:media.localKey,restart:m.restart===true},{frameId:media.frameId});
       if(response?.error)throw Error(response.error);return response?.data||{};
     }
@@ -440,10 +461,14 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       return writeState(id,permitted);
     }
     if(m.type==='SAVE_NOTE'){
-      if(!state.courseURL||m.note.url!==sender.url)throw Error('Не определён курс или страница изменилась');
-      let url=sender.url;
-      if(isScormPopup(sender.url)&&/^scorm-text(?::[a-f0-9]{64})?$/.test(m.note.source||'')){
-        url=scormModuleFor(sender.url,state);
+      let url=senderURL;
+      if(m.note.url!==url&&chrome.tabs?.get){
+        const live=(await chrome.tabs.get(id).catch(()=>null))?.url;
+        if(live&&new URL(live).origin===new URL(url).origin)url=live;
+      }
+      if(!state.courseURL||m.note.url!==url)throw Error('Не определён курс или страница изменилась');
+      if(isScormPopup(url)&&/^scorm-text(?::[a-f0-9]{64})?$/.test(m.note.source||'')){
+        url=scormModuleFor(url,state);
       }
       return bridge('/learning/notes','POST',{...m.note,url,courseURL:state.courseURL});
     }
@@ -454,9 +479,9 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     if(m.type==='AUDIO_BEGIN'){
       if(!state.courseURL||!state.audioArmed)throw Error('Для расшифровки нажмите «Запустить» в панели, разрешив звук вкладки');
       const {token}=await chrome.storage.local.get('token');
-      const recording=await bridge('/recordings','POST',{courseURL:state.courseURL,url:sender.url,title:m.title,mime:'audio/webm;codecs=opus',source:m.source});
+      const recording=await bridge('/recordings','POST',{courseURL:state.courseURL,url:senderURL,title:m.title,mime:'audio/webm;codecs=opus',source:m.source});
       try{await offscreen('BEGIN',id,{recordingId:recording.id,token});}catch(e){await bridge(`/recordings/${recording.id}/cancel`,'POST',{});throw e;}
-      await writeState(id,{learningVideo:{id:recording.id,key:m.key,phase:'recording',pageURL:sender.url}});return recording;
+      await writeState(id,{learningVideo:{id:recording.id,key:m.key,phase:'recording',pageURL:senderURL}});return recording;
     }
     if(m.type==='AUDIO_FINISH'){
       if(!state.learningVideo?.id||state.learningVideo.key!==m.key)throw Error('Запись не найдена');
@@ -476,14 +501,18 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       await writeState(id,{learningVideo:null});return {ok:true};
     }
     if (m.type === 'CREATE') {
-      let url=sender.url;
-      if(practicumLessonURL(sender.url)){
+      let url=senderURL;
+      if(practicumLessonURL(senderURL)){
         // MessageSender.url can still describe the document's initial SPA route.
         url=practicumLessonURL((await chrome.tabs.get(id)).url);
         if(!url||url!==practicumLessonURL(m.page.url))return {pageChanged:true};
       }else{
-        if (m.page.url !== sender.url) throw Error('Страница изменилась');
-        if(m.scorm&&isScormPopup(sender.url))url=scormModuleFor(sender.url,state);
+        if (m.page.url !== url && chrome.tabs?.get) {
+          const live = (await chrome.tabs.get(id).catch(() => null))?.url;
+          if (live && new URL(live).origin === new URL(url).origin) url = live;
+        }
+        if (m.page.url !== url) throw Error('Страница изменилась');
+        if(m.scorm&&isScormPopup(url))url=scormModuleFor(url,state);
       }
       const {courseURL}=state;
       const generic=state.generic===true&&!moodlePage(url)&&scopeOf(url)?.type!=='edx';
