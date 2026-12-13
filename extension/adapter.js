@@ -297,10 +297,6 @@
     const lessonHeading=document.querySelector('main h1,#region-main h1,#main h1,.unit-title');
     const lessonTopic=(document.title||'')+' '+text(lessonHeading);
     const path=String(location?.pathname||'').replace(/%(?:2B|3A)/gi,value=>value.toLowerCase()==='%2b'?'+':':');
-    if(/(?:course-v1:|block-v1:)[^/+]+\+MILITRLIFESAFETY\+/i.test(path)||
-      /тактик[аиуе] (?:современного )?общевойсков|тактика боевых действий|combat tactics/i.test(lessonTopic)){
-      return 'Автоматическая обработка разделов по боевой тактике недоступна.';
-    }
     if(/огнев(?:ая|ой|ую) подготовк|(?:снаряжение|снаряжать) магазин|(?:разборк|сборк)[аиу] (?:автомат|пистолет)|firearms training|weapons handling/i.test(lessonTopic)){
       return 'Автоматическое прохождение приостановлено на разделе практического применения оружия.';
     }

@@ -203,7 +203,7 @@ async function followUrFUQuiz(id,tab,explicit=false){
   const sourceId=old.origin===elearnOrigin?id:tab.openerTabId;
   if(!Number.isInteger(sourceId))return old;
   const source=sourceId===id?old:await readState(sourceId);
-  if(source.origin!==elearnOrigin||(!explicit&&(!source.running||source.manualCombatUnit))||!source.courseURL?.startsWith(elearnOrigin+'/course/view.php?')||
+  if(source.origin!==elearnOrigin||(!explicit&&!source.running)||!source.courseURL?.startsWith(elearnOrigin+'/course/view.php?')||
     !canonicalActivity(source.pageURL)?.startsWith(elearnOrigin+'/'))return old;
   const entries=source.courseEntries||[];
   const module=entries.find(entry=>canonicalActivity(entry.url)===canonicalActivity(source.pageURL))||
@@ -235,14 +235,14 @@ async function followScorm(id,tab){
   const old=await readState(id);
   if(Number.isInteger(old.scormParent)){
     const parent=await readState(old.scormParent);
-    return old.running&&(!parent.running||parent.manualCombatUnit)?writeState(id,{running:false,message:'Пауза в исходной вкладке курса'}):old;
+    return old.running&&!parent.running?writeState(id,{running:false,message:'Пауза в исходной вкладке курса'}):old;
   }
   if(!isScormPopup(tab?.url)||!Number.isInteger(tab.openerTabId))return old;
   const parentId=tab.openerTabId;
   const parent=await readState(parentId);
   const module=canonicalActivity(parent.activeModuleURL);
   const player=moodlePage(tab.url), activity=moodlePage(module), scope=scopeOf(parent.courseURL);
-  if(!parent.running||parent.manualCombatUnit||parent.scormChild||scope?.type!=='moodle'||activity?.path!=='/mod/scorm/view.php'||
+  if(!parent.running||parent.scormChild||scope?.type!=='moodle'||activity?.path!=='/mod/scorm/view.php'||
     player.origin!==activity.origin||player.basePath!==activity.basePath||!inScope(module,scope))return old;
   const cm=new URL(tab.url).searchParams.get('cm');
   if(cm&&cm!==new URL(module).searchParams.get('id'))return old;
@@ -302,7 +302,6 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     if (m.type === 'REMOVE_BANK' && popup && /^[a-f0-9-]{36}$/.test(m.bankId)) return bridge('/banks/'+m.bankId+'/remove','POST',{});
     if(m.type==='AUDIO_ARM'&&popup){
       const tab=await chrome.tabs.get(id);if(!await courseAccess(tab.url))throw Error('Откройте учебную вкладку');
-      if((await readState(id)).manualCombatUnit)throw Error('Откройте доступный раздел, чтобы снова включить запись.');
       await ensureOffscreen();
       const current=await offscreen('CHECK',id);
       if(!current.armed){const streamId=await chrome.tabCapture.getMediaStreamId({targetTabId:id});await offscreen('ARM',id,{streamId});}
@@ -345,7 +344,7 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       const resetCourse=(old.origin&&old.origin!==origin)||!!old.generic!==generic;
       const samePage=practicum?practicumLessonURL(old.pageURL)===practicum:old.pageURL===tab.url;
       const state=await writeState(id,{running:true,origin,generic,message:practicum?'Практикум: расширение запущено':generic?'Запущено в универсальном режиме':'Запущено',acted:null,runGeneration:crypto.randomUUID(),
-        ...(resetCourse?{courseURL:null,courseEntries:[],externalCourseURL:null,activeModuleURL:null,visited:[],savedLecture:null,learnedMediaKeys:[],manualCombatUnit:null}:{}),
+        ...(resetCourse?{courseURL:null,courseEntries:[],externalCourseURL:null,activeModuleURL:null,visited:[],savedLecture:null,learnedMediaKeys:[]}:{}),
         ...(samePage && !resetCourse ? {} : {jobId:null,fingerprint:null,applied:false})});
       if(chrome.tabs.sendMessage){
         const start={type:'COURSE_PILOT_START',url:tab.url};
@@ -362,7 +361,6 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     }
     if (m.type === 'RETRY' && popup) {
       const state = await readState(id);
-      if(state.manualCombatUnit)throw Error('Откройте доступный раздел, чтобы продолжить работу с заданиями.');
       if(state.learningVideo?.id&&state.learningVideo.phase==='transcribing'){
         const recording=await bridge(`/recordings/${state.learningVideo.id}`);
         if(recording.status==='error')await bridge(`/recordings/${state.learningVideo.id}/retry`,'POST',{});
@@ -375,7 +373,6 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     }
     const state = await readState(id);
     if (!state.running || state.origin !== new URL(playerFrame?sender.tab.url:sender.url).origin) throw Error('Автоматизация на паузе или переход на другой сайт');
-    if(state.manualCombatUnit&&m.type!=='PATCH')throw Error('Раздел проходится вручную.');
     if(m.type==='RETURN_URFU_COURSE'&&sender.tab&&sender.frameId===0){
       const target=canonicalActivity(m.url);
       if(!urfuQuizURL(sender.url)||!state.externalCourseURL||state.externalCourseURL!==state.courseURL||
@@ -391,9 +388,6 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       return {ok:true};
     }
     if(m.type==='EDX_UNIT'&&sender.tab&&sender.frameId===0){
-      if(/^block-v1:[^/+]+\+MILITRLIFESAFETY\+/i.test(edxUnitURL(sender.url,'page')||'')){
-        return {gate:'Автоматическая обработка разделов по боевой тактике недоступна.'};
-      }
       let frame=selectEdxFrame(edxFrames.get(id),sender.url,m.expectedURL);
       if(!frame&&(!m.action||m.action==='completion')){
         frame=await recoverEdxFrame(id,sender.url,m.expectedURL,state.runGeneration);
@@ -439,8 +433,8 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     }
     if (m.type === 'PATCH') {
       const permitted = {};
-      for (const k of ['running','message','pageURL','fingerprint','jobId','applied','acted','scope','visited','courseURL','courseEntries','activeModuleURL','savedLecture','learningVideo','learnedMediaKeys','edxSubmittedJob','edxAwaitingGradeJob','edxAwaitingGradeMessage','manualCombatUnit']) if (k in m.patch) permitted[k]=m.patch[k];
-      if(permitted.running===false||permitted.manualCombatUnit){await disarm(id,state);permitted.audioArmed=false;if(['recording','flushing'].includes(state.learningVideo?.phase))permitted.learningVideo=null;}
+      for (const k of ['running','message','pageURL','fingerprint','jobId','applied','acted','scope','visited','courseURL','courseEntries','activeModuleURL','savedLecture','learningVideo','learnedMediaKeys','edxSubmittedJob','edxAwaitingGradeJob','edxAwaitingGradeMessage']) if (k in m.patch) permitted[k]=m.patch[k];
+      if(permitted.running===false){await disarm(id,state);permitted.audioArmed=false;if(['recording','flushing'].includes(state.learningVideo?.phase))permitted.learningVideo=null;}
       if(permitted.courseURL && state.courseURL && permitted.courseURL!==state.courseURL){await disarm(id,state);permitted.audioArmed=false;permitted.learningVideo=null;permitted.learnedMediaKeys=[];permitted.savedLecture=null;}
       return writeState(id,permitted);
     }

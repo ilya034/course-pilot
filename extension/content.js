@@ -12,8 +12,6 @@
   let scormActivation=null;
   let scormSubmission=null;
   const unitFrame=()=>A.all('#unit-iframe,iframe[src*="/xblock/"],iframe[src*="/container/"]').find(A.visible);
-  const combatGate='Автоматическая обработка разделов по боевой тактике недоступна.';
-  const combatUnit=()=>({page:N.normalizeURL(location.href),frame:N.normalizeURL(unitFrame()?.src)});
   let busy=false, lastMessage='', sessionURL=pageIdentity(), mountedAt=Date.now();
   let settleTimer=null, completionTimer=null, watchingCompletion=false;
   const renderDelay=1200;
@@ -22,16 +20,7 @@
   async function patch(patch){return send('PATCH',{patch});}
   async function report(message){if(lastMessage===message)return;lastMessage=message;await patch({message});}
   async function pause(message){await patch({running:false,message});lastMessage=message;}
-  async function stopAtGate(gate,state,autoNext){
-    if(gate!==combatGate){await pause(gate);return;}
-    const instructions='Этот раздел по боевой тактике нужно пройти на сайте курса вручную.';
-    if(!autoNext){await pause(`${instructions} На доступном разделе нажмите «Запустить».`);return;}
-    const unit=combatUnit();
-    if(state.manualCombatUnit?.page!==unit.page||state.manualCombatUnit?.frame!==unit.frame){
-      await patch({manualCombatUnit:unit,message:`${instructions} Откройте следующий раздел вручную. Course Pilot продолжит, если он доступен для автоматической обработки.`});
-    }
-  }
-  async function assertRunning(){const {state}=await send('STATUS');if(!state.running||state.manualCombatUnit||state.origin!==location.origin)throw Error('Работа на паузе');return state;}
+  async function assertRunning(){const {state}=await send('STATUS');if(!state.running||state.origin!==location.origin)throw Error('Работа на паузе');return state;}
   async function clickOnce(el,state,tag){
     const page=pageIdentity();
     const action=`${page}:${tag}`;
@@ -40,10 +29,10 @@
       const url=new URL(el.href,location.href);
       if(url.origin!==location.origin)throw Error('Переход на другой сайт остановлен');
     }
-    const activeState=await assertRunning();
+    await assertRunning();
     const gate=A.gate();
     if(gate){
-      await stopAtGate(gate,activeState,gate===combatGate&&(await send('STATUS')).settings.autoNext);
+      await pause(gate);
       return false;
     }
     const stillCurrent=()=>pageIdentity()===page&&el.isConnected!==false&&!el.disabled;
@@ -275,7 +264,7 @@
     const current=()=>location.href===page.href&&(iframe?iframe.contentDocument===doc:document===doc);
     for(const content of documents){
       const gate=A.gate(content,new URL(content.URL));
-      if(gate){await stopAtGate(gate,state,settings.autoNext);return;}
+      if(gate){await pause(gate);return;}
     }
     if(screen.interactive&&await runScormQuestion(state,settings,doc,{...screen,documents},current))return;
     const notes=screen.interactive?[]:documents.map(content=>L.extractLecture(content,content.URL,{bodyFallback:true})).filter(Boolean);
@@ -394,12 +383,7 @@
       if(state.scormChild)return;
       const gate=A.gate();
       const manualGate=gate==='Автоматическое прохождение приостановлено на разделе практического применения оружия.';
-      if(gate&&!manualGate){await stopAtGate(gate,state,settings.autoNext);return;}
-      if(state.manualCombatUnit){
-        const {page,frame}=combatUnit();
-        const held=state.manualCombatUnit;
-        if((page===held.page&&(!frame||frame===held.frame))||(held.frame&&frame===held.frame))return;
-      }
+      if(gate&&!manualGate){await pause(gate);return;}
       if(pageURL!==sessionURL){
         sessionURL=pageURL;mountedAt=Date.now();frameWaitSince=null;
         previousFrameURL=activeFrameURL;activeFrameURL=null;
@@ -414,10 +398,6 @@
       }
       if(settleTimer!==null){globalThis.clearTimeout?.(settleTimer);settleTimer=null;}
       startURL=null;
-      if(state.manualCombatUnit){
-        state=await patch({manualCombatUnit:null,jobId:null,fingerprint:null,applied:false,acted:null,
-          activeModuleURL:state.externalCourseURL?state.activeModuleURL:null,message:'Проверяю открытый вами раздел.'});
-      }
       if(state.pageURL!==pageURL){
         state=await patch({pageURL,jobId:null,fingerprint:null,applied:false,acted:null,message:'Открыта следующая страница'});
       }
@@ -487,7 +467,7 @@
         return;
       }
       frameWaitSince=null;
-      if(frame?.gate){await stopAtGate(frame.gate,state,settings.autoNext);return;}
+      if(frame?.gate){await pause(frame.gate);return;}
       if(frame?.completed){
         await advance(state,settings);return;
       }

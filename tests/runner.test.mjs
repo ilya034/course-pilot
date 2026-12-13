@@ -95,41 +95,6 @@ test('a verification gate prevents any automatic course action',async()=>{
   assert.match(h.state.message,/Пауза перед проверкой/);
 });
 
-const combatGate = 'Автоматическая обработка разделов по боевой тактике недоступна.';
-
-test('combat lessons wait for manual navigation before any new model request', async () => {
-  const h = await harness({ model: { gate: combatGate, completed: true } });
-  h.model.next = h.control('next');
-  await h.tick();
-  assert.equal(h.state.running, true);
-  assert.ok(h.state.manualCombatUnit);
-  assert.match(h.state.message, /вручную/);
-  assert.deepEqual(h.state.visited, []);
-  assert.deepEqual(h.clicks, []);
-  assert.deepEqual(h.assigned, []);
-
-  h.model.gate = null;
-  await h.tick();
-  assert.ok(h.state.manualCombatUnit);
-  assert.deepEqual(h.clicks, []);
-  assert.equal(h.messages.filter(m => !['PATCH','STATUS'].includes(m.type)).length, 0);
-
-  const nextURL = `${origin}/mod/quiz/view.php?id=17788`;
-  h.location.href = nextURL;
-  h.model.completed = false;
-  h.model.snapshot.page = { url: nextURL, title: 'История', questions: [question('q1')] };
-  await h.tick();
-  await h.tick();
-  assert.equal(h.state.manualCombatUnit, null);
-  assert.equal(h.messages.find(m => m.type === 'CREATE').page.url, nextURL);
-});
-
-test('combat lessons explain how to restart when automatic continuation is off', async () => {
-  const h = await harness({ settings: { autoNext: false }, model: { gate: combatGate } });
-  assert.equal(h.state.running, false);
-  assert.match(h.state.message, /вручную.*«Запустить»/);
-});
-
 test('a universal quiz fills recognized answers and leaves navigation and submission to the user',async()=>{
   const origin='https://quiz.example', url=origin+'/tests/first';
   const snapshot={page:{url,title:'Quiz',context:'',questions:[question('q1')]},unsupported:[]};
@@ -231,26 +196,6 @@ test('OpenEdu saves the current frame lecture before opening the next unit', asy
       });
     }
   }
-});
-
-test('OpenEdu waits at a combat frame without polling its content', async () => {
-  const root = 'https://apps.openedu.ru/learning/course/course-v1:test+ABC+2026';
-  const home = root + '/home';
-  const url = root + '/block-v1:test+ABC+2026+type@vertical+block@unit';
-  const edxOrigin = new URL(root).origin;
-  const frameURL = 'https://courses.openedu.ru/xblock/block-v1:test+ABC+2026+type@vertical+block@unit';
-  const snapshot = { page: { url, questions: [] }, unsupported: [], assignment: false };
-  const h = await harness({
-    courseURL: home, state: { origin: edxOrigin, pageURL: url, courseURL: home },
-    location: { href: url, origin: edxOrigin, pathname: new URL(url).pathname },
-    model: { snapshot, iframe: { src: frameURL }, frame: { gate: combatGate } },
-  });
-  await h.tick();
-  await h.tick();
-  assert.equal(h.messages.filter(m => m.type === 'EDX_UNIT').length, 1);
-  assert.ok(h.state.manualCombatUnit);
-  assert.deepEqual(h.assigned, []);
-  assert.deepEqual(h.clicks, []);
 });
 
 test('course page can advance after the shorter render delay', async () => {

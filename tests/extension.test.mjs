@@ -487,22 +487,6 @@ test('a practical weapons lesson is paused before automation',async()=>{
   const a=await adapter({document:{title:'Аннотация | Огневая подготовка из стрелкового оружия',querySelector:()=>null}});
   assert.match(a.gate(),/приостановлено/);
 });
-test('an operational combat tactics lesson is stopped before frame recovery',async()=>{
-  const a=await adapter({document:{title:'Основы тактики общевойсковых подразделений',querySelector:()=>null}});
-  assert.match(a.gate(),/боевой тактике/);
-});
-test('a manual combat section disarms audio and rejects model requests and retries', async () => {
-  const b = await background();
-  const unit = { page: content.url, frame: null };
-  b.session['tab:3'] = { running: true, origin: new URL(content.url).origin, audioArmed: true, jobId: 'old-job' };
-  const { data: held } = await b.send({ type: 'PATCH', patch: { manualCombatUnit: unit } }, content);
-  assert.equal(held.audioArmed, false);
-  assert.deepEqual(held.manualCombatUnit, unit);
-  const request = { type: 'CREATE', kind: 'answers', page: { url: content.url } };
-  assert.match((await b.send(request, content)).error, /вручную/);
-  assert.match((await b.send({ type: 'RETRY', tabId: 3 }, popup)).error, /доступный раздел/);
-  assert.equal(b.requests(), 0);
-});
 test('OpenEdu only reads the registered frame for the current unit',async()=>{
   const id='block-v1:test+ABC+2026+type@vertical+block@unit';
   const url='https://apps.openedu.ru/learning/course/course-v1:test+ABC+2026/'+id;
