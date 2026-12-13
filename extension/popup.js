@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id);
-let tabId, tabURL, tabTitle='', courseURL='', actionError='', pending=false;
+let tabId, tabURL, tabTitle='', courseURL='', currentCourseKey=null, isPopup=true, actionError='', pending=false;
 const options=['autoNext','autoSubmit','makeFiles','rememberLectures'];
 async function send(type,extra={}){const r=await chrome.runtime.sendMessage({type,tabId,...extra});if(r?.error||!r?.data)throw Error(r?.error||'Фоновый процесс не ответил. Перезагрузите расширение.');return r.data;}
 async function checkBridge(){
@@ -18,7 +18,7 @@ async function loadProviders(){
     select.replaceChildren(placeholder,...providers.map(profile=>new Option(profile.name+(profile.model&&profile.model!==profile.name?' · '+profile.model:''),profile.id)));
     select.value=providers.some(profile=>profile.id===providerId)?providerId:'';
     $('removeProvider').disabled=!select.value;
-    $('providerStatus').textContent=providers.length?'':'Добавьте профиль, чтобы отправлять задания.';
+    $('providerStatus').textContent=providers.length?'':'Необязательно, если подключена база ответов (ненайденные вопросы будут пропущены).';
   }catch(e){$('providerStatus').textContent=e.message;}
 }
 function configureProviderForm(){
@@ -96,16 +96,17 @@ async function loadBanks(){
   try{
     const targetURL=activeCourseURL();
     const {banks,courseKey,courseBankIds}=await send('BANKS',{courseURL:targetURL});
+    currentCourseKey=courseKey||null;
     const linkedSet=new Set(courseBankIds||[]);
-    $('bankBindCourse').disabled=!courseKey;
-    if(!courseKey)$('bankBindCourse').checked=false;
+    $('bankBindCourse').disabled=!currentCourseKey;
+    if(!currentCourseKey)$('bankBindCourse').checked=false;
     if(!banks.length){
       list.replaceChildren();
-      status.textContent='Базы не добавлены. При наличии базы поиск выполняется до обращения к нейросети.';
+      status.textContent='Базы не добавлены. Можно работать по базе без нейросети (ненайденные вопросы пропускаются).';
       return;
     }
-    status.textContent=courseKey
-      ? (linkedSet.size?`Для текущего курса подключено баз: ${linkedSet.size} (сначала поиск по базе, затем нейросеть)`:'Для текущего курса базы не подключены — отметьте нужную ниже.')
+    status.textContent=currentCourseKey
+      ? (linkedSet.size?`Для текущего курса подключено баз: ${linkedSet.size} (при отсутствии нейросети ненайденные вопросы пропускаются)`:'Для текущего курса базы не подключены — отметьте нужную ниже.')
       : 'Откройте страницу курса, чтобы привязать базу к курсу.';
     list.replaceChildren(...banks.map(bank=>{
       const row=document.createElement('div');row.className='bank-item';
@@ -137,13 +138,20 @@ async function loadBanks(){
     }));
   }catch(error){list.replaceChildren();status.textContent=error.message;}
 }
+function openBankForm(){
+  $('bankForm').reset();
+  $('bankBindCourse').checked=!!currentCourseKey;
+  $('bankBindCourse').disabled=!currentCourseKey;
+  $('bankForm').hidden=false;
+  $('bankFile').focus();
+}
 function bindBanks(){
   $('addBank').onclick=()=>{
-    $('bankForm').reset();
-    $('bankBindCourse').checked=!!activeCourseURL();
-    $('bankBindCourse').disabled=!activeCourseURL();
-    $('bankForm').hidden=false;
-    $('bankFile').focus();
+    if(isPopup&&chrome.tabs?.create){
+      chrome.tabs.create({url:chrome.runtime.getURL(`popup.html?sourceTabId=${encodeURIComponent(tabId||'')}&addBank=1`)});
+      return;
+    }
+    openBankForm();
   };
   $('closeBank').onclick=()=>{$('bankForm').reset();$('bankForm').hidden=true;};
   $('bankForm').onsubmit=async event=>{
@@ -155,7 +163,7 @@ function bindBanks(){
     $('bankStatus').textContent='Импортирую базу…';
     try{
       const contentBase64=await fileToBase64(file);
-      const bind=$('bankBindCourse').checked&&!!activeCourseURL();
+      const bind=$('bankBindCourse').checked&&!!currentCourseKey&&!!activeCourseURL();
       await send('ADD_BANK',{bank:{
         name:$('bankName').value.trim(),
         fileName:file.name,
@@ -178,7 +186,12 @@ async function refresh(){
   }catch(e){$('status').textContent=e.message;}
 }
 async function init(){
-  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  const ownTab=await chrome.tabs.getCurrent?.().catch(()=>null);
+  isPopup=!ownTab;
+  const params=new URLSearchParams(location.search);
+  const sourceTabId=Number(params.get('sourceTabId'))||null;
+  let tab=sourceTabId?await chrome.tabs.get(sourceTabId).catch(()=>null):null;
+  if(!tab){const [activeTab]=await chrome.tabs.query({active:true,currentWindow:true});tab=activeTab;}
   tabId=tab?.id;tabURL=tab?.url;tabTitle=tab?.title||'';
   $('extensionId').textContent=chrome.runtime.id;
   $('version').textContent=chrome.runtime.getManifest().version;
@@ -211,7 +224,8 @@ async function init(){
   };
   checkBridge();
   loadProviders();
-  loadBanks();
+  await loadBanks();
+  if(params.get('addBank')==='1')openBankForm();
   await refresh();setInterval(refresh,2000);
 }
 init().catch(e=>{$('status').textContent=e.message;});

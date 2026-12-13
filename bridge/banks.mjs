@@ -260,8 +260,19 @@ export function normalizeText(value) {
     .trim();
 }
 
+function canonicalizeAbbreviations(value) {
+  return value
+    .replace(/(?<![\p{L}\p{N}])российск\p{L}*\s+федерац\p{L}*(?![\p{L}\p{N}])/gu, 'рф')
+    .replace(/(?<![\p{L}\p{N}])вооруженн\p{L}*\s+сил\p{L}*\s+рф(?![\p{L}\p{N}])/gu, 'вс рф')
+    .replace(/(?<![\p{L}\p{N}])федеральн\p{L}*\s+закон\p{L}*(?![\p{L}\p{N}])/gu, 'фз')
+    .replace(/(?<![\p{L}\p{N}])чрезвычайн\p{L}*\s+ситуац\p{L}*(?![\p{L}\p{N}])/gu, 'чс')
+    .replace(/(?<![\p{L}\p{N}])гражданск\p{L}*\s+оборон\p{L}*(?![\p{L}\p{N}])/gu, 'го')
+    .replace(/(?<![\p{L}\p{N}])безопасност\p{L}*\s+жизнедеятельност\p{L}*(?![\p{L}\p{N}])/gu, 'бжд')
+    .replace(/(?<![\p{L}\p{N}])нормативн\p{L}*\s+правов\p{L}*\s+акт\p{L}*(?![\p{L}\p{N}])/gu, 'нпа');
+}
+
 function normalizeQuestion(value) {
-  return normalizeText(value)
+  return canonicalizeAbbreviations(normalizeText(value))
     .replace(/^(?:вопрос\s*№?\s*\d+\s*[:.)-]?\s*|\d+\s*[.)]\s+)/u, '')
     .replace(/_+/g, ' ')
     .replace(/[.…:?!,;]+$/g, '')
@@ -270,7 +281,7 @@ function normalizeQuestion(value) {
 }
 
 function normalizeOption(value) {
-  return normalizeText(value)
+  return canonicalizeAbbreviations(normalizeText(value))
     .replace(/^(?:[a-zа-я0-9]{1,2}[.)]\s+|[-•*·]\s+)/u, '')
     .replace(/[.;,]+$/g, '')
     .replace(/\s+/g, ' ')
@@ -288,6 +299,13 @@ function diceSimilarity(aTokens, bTokens) {
   return (2 * common) / (aTokens.size + bTokens.size);
 }
 
+function tokenRecall(targetTokens, containerTokens) {
+  if (!targetTokens.size || !containerTokens.size) return 0;
+  let common = 0;
+  for (const token of targetTokens) if (containerTokens.has(token)) common++;
+  return common / targetTokens.size;
+}
+
 function matchOption(answerText, options) {
   const normAns = normalizeOption(answerText);
   if (!normAns) return null;
@@ -301,7 +319,7 @@ function matchOption(answerText, options) {
     value: opt.value,
     score: diceSimilarity(ansTokens, tokensOf(normalizeOption(opt.text))),
   })).sort((a, b) => b.score - a.score);
-  if (!scored.length || scored[0].score < 0.88) return null;
+  if (!scored.length || scored[0].score < 0.86) return null;
   if (scored.length > 1 && scored[0].score - scored[1].score < 0.05) return null;
   return scored[0].value;
 }
@@ -337,6 +355,97 @@ function resolveField(field, entryAnswers) {
   return null;
 }
 
+function extractFieldSegments(question) {
+  const fields = Array.isArray(question.fields) ? question.fields : [];
+  const raw = normalizeText(question.text);
+  if (!fields.length || !raw) return fields.map(() => raw);
+
+  if (fields.length === 1) {
+    const opts = (fields[0].options || []).map(o => normalizeText(o.text)).filter(t => t.length >= 2);
+    let earliest = -1;
+    for (const opt of opts) {
+      const idx = raw.indexOf(opt);
+      if (idx >= 5 && (earliest === -1 || idx < earliest)) earliest = idx;
+    }
+    return [earliest >= 5 ? raw.slice(0, earliest).trim() : raw];
+  }
+
+  const spans = [];
+  let cursor = 0;
+  for (const field of fields) {
+    const opts = (field.options || []).map(o => normalizeText(o.text)).filter(t => t.length >= 1);
+    let firstStart = -1;
+    let lastEnd = cursor;
+    let searchPos = cursor;
+    for (const opt of opts) {
+      const idx = raw.indexOf(opt, searchPos);
+      if (idx !== -1) {
+        if (firstStart === -1) firstStart = idx;
+        lastEnd = idx + opt.length;
+        searchPos = lastEnd;
+      }
+    }
+    spans.push({ firstStart, lastEnd });
+    if (firstStart !== -1) cursor = lastEnd;
+  }
+
+  const segments = [];
+  let segStart = 0;
+  for (let i = 0; i < fields.length; i++) {
+    const span = spans[i];
+    if (span.firstStart !== -1) {
+      segments.push(raw.slice(segStart, span.firstStart).trim());
+      segStart = span.lastEnd;
+    } else {
+      const nextWithSpan = spans.slice(i + 1).find(s => s.firstStart !== -1);
+      const segEnd = nextWithSpan ? nextWithSpan.firstStart : raw.length;
+      segments.push(raw.slice(segStart, segEnd).trim());
+    }
+  }
+  return segments;
+}
+
+function findCandidatesForPrompt(promptText, indexed, byExact) {
+  const qNorm = normalizeQuestion(promptText);
+  if (!qNorm) return { candidates: [], strong: false };
+
+  const exact = byExact.get(qNorm);
+  if (exact?.length) return { candidates: exact, strong: true };
+
+  const contained = indexed.filter(item =>
+    (item.norm.length >= 10 && qNorm.includes(item.norm)) ||
+    (qNorm.length >= 15 && item.norm.includes(qNorm))
+  );
+  if (contained.length) {
+    contained.sort((a, b) => b.norm.length - a.norm.length || a.idx - b.idx);
+    const maxLen = contained[0].norm.length;
+    return {
+      candidates: contained.filter(item => maxLen - item.norm.length <= 3),
+      strong: true,
+    };
+  }
+
+  const qTokens = tokensOf(qNorm);
+  if (qTokens.size < 3) return { candidates: [], strong: false };
+
+  const scored = [];
+  for (const item of indexed) {
+    if (item.tokens.size < 3) continue;
+    const dice = diceSimilarity(qTokens, item.tokens);
+    const recall = item.tokens.size >= 4 ? tokenRecall(item.tokens, qTokens) : 0;
+    if (dice >= 0.84 || recall >= 0.9) {
+      scored.push({ item, score: Math.max(dice, recall * 0.95), dice, recall });
+    }
+  }
+  if (!scored.length) return { candidates: [], strong: false };
+  scored.sort((a, b) => b.score - a.score || b.dice - a.dice || a.item.idx - b.item.idx);
+  const topScore = scored[0].score;
+  return {
+    candidates: scored.filter(x => topScore - x.score <= 0.03).map(x => x.item),
+    strong: false,
+  };
+}
+
 export function matchQuestions(questions, entries) {
   if (!Array.isArray(questions) || !questions.length || !Array.isArray(entries) || !entries.length) {
     return { matched: [], unmatched: questions || [] };
@@ -356,54 +465,43 @@ export function matchQuestions(questions, entries) {
   const unmatched = [];
 
   for (const question of questions) {
-    if (!Array.isArray(question.fields) || question.fields.length !== 1) {
+    const fields = Array.isArray(question.fields) ? question.fields : [];
+    if (!fields.length) {
       unmatched.push(question);
       continue;
     }
-    const [field] = question.fields;
-    const qNorm = normalizeQuestion(question.text);
-    if (!qNorm) { unmatched.push(question); continue; }
+    const segments = extractFieldSegments(question);
+    const matchedFields = [];
+    const unmatchedFields = [];
 
-    let candidates = byExact.get(qNorm) || [];
-    if (!candidates.length) {
-      const qTokens = tokensOf(qNorm);
-      if (qTokens.size >= 3) {
-        const scored = indexed
-          .map(item => ({ item, score: diceSimilarity(qTokens, item.tokens) }))
-          .filter(x => x.score >= 0.86)
-          .sort((a, b) => b.score - a.score || a.item.idx - b.item.idx);
-        if (scored.length) {
-          const topScore = scored[0].score;
-          candidates = scored.filter(x => topScore - x.score <= 0.03).map(x => x.item);
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i];
+      const { candidates, strong } = findCandidatesForPrompt(segments[i] || question.text, indexed, byExact);
+      const resolved = [];
+      for (const candidate of candidates) {
+        const values = resolveField(field, candidate.entry.answers);
+        if (values !== null) {
+          resolved.push({ key: JSON.stringify([...values].sort()), values });
         }
       }
-    }
 
-    const resolved = [];
-    for (const candidate of candidates) {
-      const values = resolveField(field, candidate.entry.answers);
-      if (values !== null) {
-        resolved.push({ key: JSON.stringify([...values].sort()), values });
+      if (!resolved.length) {
+        unmatchedFields.push(field);
+        continue;
       }
-    }
-
-    if (!resolved.length) {
-      unmatched.push(question);
-      continue;
-    }
-    // Accept if all resolving candidates agree, or if the first (highest-priority bank) resolved uniquely among exact matches.
-    const uniqueKeys = new Set(resolved.map(r => r.key));
-    if (uniqueKeys.size === 1) {
-      matched.push({ id: question.id, fields: [{ id: field.id, values: resolved[0].values }] });
-    } else {
-      // If multiple banks have different answers for the same question, prefer the first one only when
-      // we had an exact question match from an earlier (higher-priority) bank.
-      const exactFirst = byExact.has(qNorm) ? resolved[0] : null;
-      if (exactFirst) {
-        matched.push({ id: question.id, fields: [{ id: field.id, values: exactFirst.values }] });
+      const uniqueKeys = new Set(resolved.map(r => r.key));
+      if (uniqueKeys.size === 1 || strong) {
+        matchedFields.push({ id: field.id, values: resolved[0].values });
       } else {
-        unmatched.push(question);
+        unmatchedFields.push(field);
       }
+    }
+
+    if (matchedFields.length) {
+      matched.push({ id: question.id, fields: matchedFields });
+    }
+    if (unmatchedFields.length) {
+      unmatched.push({ ...question, fields: unmatchedFields });
     }
   }
 
@@ -468,7 +566,6 @@ export async function createBankStore({ dataDir }) {
       }
 
       const key = courseURL ? courseKey(courseURL) : null;
-      if (courseURL && !key) throw Error('Не удалось определить курс для привязки базы.');
 
       return serialize(async () => {
         if (index.banks.length >= MAX_BANKS) throw Error(`Достигнут предел числа баз (${MAX_BANKS}).`);

@@ -271,7 +271,8 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
   if(audioDocument&&['AUDIO_ERROR','AUDIO_LOST'].includes(m.type)){
     readState(m.tabId).then(async state=>{await disarm(m.tabId,state);await writeState(m.tabId,{running:false,audioArmed:false,learningVideo:null,message:m.message||'Захват звука вкладки остановлен'});}).catch(()=>{});reply({data:{ok:true}});return;
   }
-  const popup = sender.url===chrome.runtime.getURL('popup.html');
+  const popupURL = chrome.runtime.getURL('popup.html');
+  const popup = sender.url === popupURL || !!sender.url?.startsWith(popupURL + '?');
   const playerFrame=m.type==='FRAME_MEDIA'&&sender.tab&&sender.frameId>0;
   const id = popup?m.tabId:sender.tab?.id;
   if (!popup && !playerFrame && !(m.type==='EDX_FRAME_READY'&&sender.tab&&sender.frameId>0) && (!sender.tab || sender.frameId !== 0)) {reply({error:'Источник не разрешён'}); return;}

@@ -11,3 +11,4 @@ label[for="provider"]{margin-bottom:4px;font-weight:600}
 .bank-item label{display:flex;align-items:center;gap:6px;margin:0;flex:1;min-width:0;cursor:pointer}
 .bank-item .bank-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bank-item .bank-remove{padding:2px 7px;font-size:12px;line-height:1.2}
+@media (min-width:500px){body{margin:24px auto}}

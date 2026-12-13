@@ -143,6 +143,38 @@ test('matchQuestions resolves radio, checkbox, text, number and leaves uncertain
   assert.deepEqual(unmatched.map(q => q.id), ['q4']);
 });
 
+test('matchQuestions resolves multi-field OpenEdu problems with embedded options and Russian abbreviations', () => {
+  const entries = [
+    {
+      question: 'Военная доктрина Российской Федерации – это…',
+      answers: ['система официально принятых в государстве взглядов'],
+    },
+    {
+      question: 'Устав внутренней службы Вооруженных Сил Российской Федерации определяет…',
+      answers: ['права и обязанности военнослужащих ВС РФ и взаимоотношения между ними'],
+    },
+  ];
+  const questions = [{
+    id: 'q0',
+    text: 'Тесты для самоконтроля 3 points possible Выберите правильный вариант ответа Военная доктрина Российской Федерации – это… система официально принятых в государстве взглядов другой вариант нет ответа Выберите правильный вариант ответа Устав внутренней службы Вооруженных Сил Российской Федерации определяет… иной ответ права и обязанности военнослужащих Вооруженных Сил Российской Федерации и взаимоотношения между ними нет ответа Выберите правильный вариант ответа Вопрос которого нет в базе вариант А вариант Б Отправить',
+    fields: [
+      { id: 'q0_f0', type: 'radio', options: [{ value: 'o0', text: 'система официально принятых в государстве взглядов' }, { value: 'o1', text: 'другой вариант' }] },
+      { id: 'q0_f1', type: 'radio', options: [{ value: 'o0', text: 'иной ответ' }, { value: 'o1', text: 'права и обязанности военнослужащих Вооруженных Сил Российской Федерации и взаимоотношения между ними' }] },
+      { id: 'q0_f2', type: 'radio', options: [{ value: 'o0', text: 'вариант А' }, { value: 'o1', text: 'вариант Б' }] },
+    ],
+  }];
+  const { matched, unmatched } = matchQuestions(questions, entries);
+  assert.deepEqual(matched, [{
+    id: 'q0',
+    fields: [
+      { id: 'q0_f0', values: ['o0'] },
+      { id: 'q0_f1', values: ['o1'] },
+    ],
+  }]);
+  assert.equal(unmatched.length, 1);
+  assert.deepEqual(unmatched[0].fields.map(f => f.id), ['q0_f2']);
+});
+
 test('courseKey unifies OpenEdu hosts for the same course', () => {
   const a = courseKey('https://apps.openedu.ru/learning/course/course-v1:urfu+LIFE+spring_2026/block-v1:urfu+LIFE+spring_2026+type@vertical+block@123');
   const b = courseKey('https://courses.openedu.ru/courses/course-v1:urfu+LIFE+spring_2026/courseware/1/2/');
@@ -285,6 +317,56 @@ test('bridge answers from bank without LLM on full match and merges partial matc
       { id: 'q0', fields: [{ id: 'q0_f0', values: ['o1'] }] },
       { id: 'q1', fields: [{ id: 'q1_f0', values: ['ответ-от-модели'] }] },
     ]);
+
+    // 3. No provider selected: partial match skips unmatched questions and returns needs_input.
+    const noLlmPartial = await api('/jobs', 'POST', {
+      idempotencyKey: 'bank-no-llm-partial',
+      kind: 'answers',
+      page: {
+        url: lessonURL,
+        courseURL,
+        title: 'Тест 3',
+        context: '',
+        questions: [
+          {
+            id: 'q0',
+            text: 'Пространство деятельности человека',
+            fields: [{ id: 'q0_f0', type: 'radio', options: [{ value: 'o0', text: 'ноксосфера' }, { value: 'o1', text: 'гомосфера' }] }],
+          },
+          {
+            id: 'q1',
+            text: 'Новый вопрос вне базы',
+            fields: [{ id: 'q1_f0', type: 'text', options: [] }],
+          },
+        ],
+      },
+    });
+    assert.equal(noLlmPartial.status, 200);
+    assert.equal(noLlmPartial.body.status, 'needs_input');
+    assert.equal(noLlmPartial.body.providerName, 'База ответов');
+    assert.deepEqual(noLlmPartial.body.result.answers, [{ id: 'q0', fields: [{ id: 'q0_f0', values: ['o1'] }] }]);
+
+    // 4. No provider selected: 0 matches returns needs_input with empty answers instead of failing.
+    const noLlmMiss = await api('/jobs', 'POST', {
+      idempotencyKey: 'bank-no-llm-miss',
+      kind: 'answers',
+      page: {
+        url: lessonURL,
+        courseURL,
+        title: 'Тест 4',
+        context: '',
+        questions: [
+          {
+            id: 'q1',
+            text: 'Совсем неизвестный вопрос',
+            fields: [{ id: 'q1_f0', type: 'text', options: [] }],
+          },
+        ],
+      },
+    });
+    assert.equal(noLlmMiss.status, 200);
+    assert.equal(noLlmMiss.body.status, 'needs_input');
+    assert.deepEqual(noLlmMiss.body.result.answers, []);
   } finally {
     await bridge.close();
     await fs.rm(dir, { recursive: true, force: true });

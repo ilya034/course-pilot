@@ -328,9 +328,17 @@ export async function createBridge(options = {}) {
       timeout.unref();
       try {
         const proxy=provider.type==='codex'&&job.request.page.url.startsWith('https://practicum.yandex.ru/')?practicumCodexProxy:undefined;
-        const bankIds=new Set((job.bankAnswers||[]).map(a=>a.id));
-        const llmJob=bankIds.size
-          ? {...job,request:{...job.request,page:{...job.request.page,questions:job.request.page.questions.filter(q=>!bankIds.has(q.id))}}}
+        const bankFieldMap=new Map((job.bankAnswers||[]).map(a=>[a.id,new Set((a.fields||[]).map(f=>f.id))]));
+        const llmQuestions=bankFieldMap.size
+          ? job.request.page.questions.map(q=>{
+              const covered=bankFieldMap.get(q.id);
+              if(!covered)return q;
+              const remaining=q.fields.filter(f=>!covered.has(f.id));
+              return remaining.length?{...q,fields:remaining}:null;
+            }).filter(Boolean)
+          : job.request.page.questions;
+        const llmJob=bankFieldMap.size
+          ? {...job,request:{...job.request,page:{...job.request.page,questions:llmQuestions}}}
           : job;
         const args={dir,job:llmJob,schemaPath,signal:controller.signal,proxy,
           useSystemRoute:provider.type==='codex'&&codexUseSystemRoute&&!proxy,
@@ -357,16 +365,28 @@ export async function createBridge(options = {}) {
           delete job.remoteTaskId;
         } else {
           const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
-          if (bankIds.size && Array.isArray(result?.answers)) {
-            const llmOnly = result.answers.filter(a => !bankIds.has(a?.id));
-            result.answers = [...job.bankAnswers, ...llmOnly];
+          if (bankFieldMap.size && Array.isArray(result?.answers)) {
+            const byId = new Map();
+            for (const a of job.bankAnswers) byId.set(a.id, [...(a.fields || [])]);
+            for (const a of result.answers) {
+              if (!a?.id || !Array.isArray(a.fields)) continue;
+              const covered = bankFieldMap.get(a.id);
+              const existing = byId.get(a.id) || [];
+              for (const f of a.fields) {
+                if (!covered?.has(f?.id)) existing.push(f);
+              }
+              byId.set(a.id, existing);
+            }
+            result.answers = [...byId.entries()].map(([id, fields]) => ({ id, fields }));
           }
           const validated = await validateResult(result, job.request, dir);
           if (job.status === 'cancelled' || stopping) return;
           job.result = validated;
           job.status = job.result.status;
-          job.message = bankIds.size && job.result.status === 'ready'
-            ? `База ответов (${bankIds.size}) + ${provider.name} (${job.request.page.questions.length - bankIds.size})`
+          const bankFieldCount = (job.bankAnswers || []).reduce((sum, a) => sum + (a.fields?.length || 0), 0);
+          const totalFieldCount = job.request.page.questions.reduce((sum, q) => sum + (q.fields?.length || 0), 0);
+          job.message = bankFieldCount && job.result.status === 'ready'
+            ? `База ответов (${bankFieldCount}) + ${provider.name} (${totalFieldCount - bankFieldCount})`
             : job.result.message;
         }
       } catch (e) {
@@ -467,25 +487,41 @@ export async function createBridge(options = {}) {
         const inputHash=crypto.createHash('sha256').update(JSON.stringify(input)).digest('hex');
         const job = await mutate(async () => {
           const prior = [...jobs.values()].find(j => j.request.idempotencyKey === input.idempotencyKey);
-          if (prior) { if ((prior.inputHash||crypto.createHash('sha256').update(JSON.stringify(prior.request)).digest('hex'))!==inputHash) throw new Error('Idempotency key reused for different input'); return prior; }
+          if (prior && !(prior.providerName === 'База ответов' && prior.status === 'needs_input')) { if ((prior.inputHash||crypto.createHash('sha256').update(JSON.stringify(prior.request)).digest('hex'))!==inputHash) throw new Error('Idempotency key reused for different input'); return prior; }
           const bankMatch = input.kind === 'answers' ? await banks.matchPage(input.page) : null;
-          const allFromBank = !!(bankMatch && input.page.questions.length > 0 && bankMatch.unmatched.length === 0 && bankMatch.matched.length === input.page.questions.length);
+          const countFields = list => (list || []).reduce((sum, item) => sum + (item.fields?.length || 0), 0);
+          const totalFields = countFields(input.page.questions);
+          const matchedFields = countFields(bankMatch?.matched);
+          const allFromBank = !!(bankMatch && totalFields > 0 && bankMatch.unmatched.length === 0 && matchedFields === totalFields);
           if (allFromBank) {
             const id = crypto.randomUUID();
             const dir = path.join(dataDir, 'jobs', id);
             await fs.mkdir(path.join(dir, 'artifacts'), { recursive: true });
-            const message = `Ответы найдены в локальной базе (${bankMatch.matched.length}/${input.page.questions.length})`;
+            const message = `Ответы найдены в локальной базе (${matchedFields}/${totalFields})`;
             const validated = await validateResult({ status: 'ready', message, answers: bankMatch.matched, files: [] }, input, dir);
             const created = { id, request: input, inputHash, providerName: 'База ответов', status: 'ready', attempts: 1, createdAt: now(), message, result: validated };
             await save(created); jobs.set(created.id, created); return created;
           }
           const provider=providers.find(item=>item.id===input.providerId);
-          if(!provider)throw Error('Добавьте и выберите нейросеть в Course Pilot.');
+          if(!provider){
+            if (input.kind === 'answers' && bankMatch) {
+              const id = crypto.randomUUID();
+              const dir = path.join(dataDir, 'jobs', id);
+              await fs.mkdir(path.join(dir, 'artifacts'), { recursive: true });
+              const message = matchedFields
+                ? `База ответов: найдено ${matchedFields} из ${totalFields}. Нейросеть не выбрана — ненайденные вопросы пропущены.`
+                : `В базе ответов не найдено совпадений (0/${totalFields}). Нейросеть не выбрана — заполните вручную.`;
+              const validated = await validateResult({ status: 'needs_input', message, answers: bankMatch.matched, files: [] }, input, dir);
+              const created = { id, request: input, inputHash, providerName: 'База ответов', status: 'needs_input', attempts: 1, createdAt: now(), message, result: validated };
+              await save(created); jobs.set(created.id, created); return created;
+            }
+            throw Error('Добавьте и выберите нейросеть или привяжите базу ответов к текущему курсу.');
+          }
           if ([...jobs.values()].filter(j => !terminal.has(j.status)).length >= 50) throw new Error('Queue is full');
           const memory=input.page.courseURL?await learning.getContext(input.page.courseURL,input.page.questions.map(q=>q.text).join('\n')):'';
           const request=memory?{...input,page:{...input.page,context:input.page.context+'\n\n'+memory}}:input;
           const bankAnswers = bankMatch?.matched?.length ? bankMatch.matched : undefined;
-          const created = { id: crypto.randomUUID(), request, inputHash, providerName:provider?.name||'Codex', status: 'queued', attempts: 0, createdAt: now(), message: bankAnswers ? `В очереди (из базы: ${bankAnswers.length}/${input.page.questions.length})` : 'В очереди', ...(bankAnswers ? { bankAnswers } : {}) };
+          const created = { id: crypto.randomUUID(), request, inputHash, providerName:provider?.name||'Codex', status: 'queued', attempts: 0, createdAt: now(), message: bankAnswers ? `В очереди (из базы: ${matchedFields}/${totalFields})` : 'В очереди', ...(bankAnswers ? { bankAnswers } : {}) };
           await save(created); jobs.set(created.id, created); return created;
         });
         send(res, 200, publicJob(job)); if (!terminal.has(job.status)) queueMicrotask(scheduleTick); return;
