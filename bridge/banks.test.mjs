@@ -310,6 +310,68 @@ test('matchQuestions rejects conflicting bank answers for identical situational 
   assert.deepEqual(unmatched[0].fields.map(f => f.id), ['q0_f0']);
 });
 
+test('matchQuestions keeps optionless field segments before next field prompt and skips parameterized calculation bank entries', () => {
+  const entries = [
+    {
+      question: 'Рассчитайте удельную пожарную нагрузку \\((g_у, \\ МДж/м^2)\\) материалов и горючих веществ и определите по Таблице 1 пожарную категорию помещения. Удельная пожарная нагрузка \\((g_у, \\ МДж/м^2)\\) =',
+      answers: ['40.21'],
+    },
+    {
+      question: 'Выберите пожарную категорию помещения:',
+      answers: ['B4'],
+    },
+    {
+      question: 'В помещении площадью S=75 м2, размещены материалы G1=180 кг. Найдите массу:',
+      answers: ['180'],
+    },
+  ];
+
+  // 1. Text field followed by radio field with prompt: never copy radio answer into text field,
+  // and reject static bank number when problem has unmatched numeric parameters (S=75, G1=180, ...).
+  const fireLoad = [{
+    id: 'q0',
+    text: 'Задача: В помещении площадью S=75 м2, размещены горючие материалы в количестве G1=180 кг и G2=10 кг Теплота сгорания горючих материалов Qp1=23.8 МДж/кг и Qp2=43.7 МДж/кг Рассчитайте удельную пожарную нагрузку (gу, МДж/м2) материалов и горючих веществ и определите по Таблице 1 пожарную категорию помещения. Удельная пожарная нагрузка (gу, МДж/м2) = нет ответа Выберите пожарную категорию помещения: B1 B2 B3 B4 нет ответа Отправить',
+    fields: [
+      { id: 'q0_f0', type: 'text', prompt: 'Удельная пожарная нагрузка (gу, МДж/м2) =', options: [] },
+      {
+        id: 'q0_f1',
+        type: 'radio',
+        prompt: 'Выберите пожарную категорию помещения:',
+        options: [
+          { value: 'o0', text: 'B1' },
+          { value: 'o1', text: 'B2' },
+          { value: 'o2', text: 'B3' },
+          { value: 'o3', text: 'B4' },
+        ],
+      },
+    ],
+  }];
+  const resWithPrompt = matchQuestions(fireLoad, entries);
+  assert.deepEqual(resWithPrompt.matched, [{ id: 'q0', fields: [{ id: 'q0_f1', values: ['o3'] }] }]);
+  assert.equal(resWithPrompt.unmatched.length, 1);
+  assert.deepEqual(resWithPrompt.unmatched[0].fields.map(f => f.id), ['q0_f0']);
+
+  // 2. Same layout without field.prompt: status delimiter ("нет ответа") still separates text and radio segments.
+  const fireLoadNoPrompts = [{
+    ...fireLoad[0],
+    fields: fireLoad[0].fields.map(({ prompt: _prompt, ...rest }) => rest),
+  }];
+  const resNoPrompts = matchQuestions(fireLoadNoPrompts, entries);
+  assert.deepEqual(resNoPrompts.matched, [{ id: 'q0', fields: [{ id: 'q0_f1', values: ['o3'] }] }]);
+  assert.equal(resNoPrompts.unmatched.length, 1);
+  assert.deepEqual(resNoPrompts.unmatched[0].fields.map(f => f.id), ['q0_f0']);
+
+  // 3. When bank entry contains the exact same numeric parameters, it still matches.
+  const sameParams = [{
+    id: 'q1',
+    text: 'В помещении площадью S=75 м2, размещены материалы G1=180 кг. Найдите массу:',
+    fields: [{ id: 'q1_f0', type: 'text', options: [] }],
+  }];
+  const resSameParams = matchQuestions(sameParams, entries);
+  assert.deepEqual(resSameParams.matched, [{ id: 'q1', fields: [{ id: 'q1_f0', values: ['180'] }] }]);
+  assert.equal(resSameParams.unmatched.length, 0);
+});
+
 test('courseKey unifies OpenEdu hosts for the same course', () => {
   const a = courseKey('https://apps.openedu.ru/learning/course/course-v1:urfu+LIFE+spring_2026/block-v1:urfu+LIFE+spring_2026+type@vertical+block@123');
   const b = courseKey('https://courses.openedu.ru/courses/course-v1:urfu+LIFE+spring_2026/courseware/1/2/');

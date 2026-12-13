@@ -379,6 +379,54 @@ function splitOptionlessSlice(slice, count) {
   return null;
 }
 
+function findOptionlessEnd(raw, segStart, nextField, nextSpanStart, runLen) {
+  if (nextSpanStart === -1) return raw.length;
+  const nextPrompt = typeof nextField?.prompt === 'string' ? normalizeText(nextField.prompt) : '';
+  if (nextPrompt.length >= 5) {
+    const maxPos = nextSpanStart - nextPrompt.length;
+    if (maxPos >= segStart) {
+      const idx = raw.lastIndexOf(nextPrompt, maxPos);
+      if (idx >= segStart) return idx;
+    }
+  }
+
+  const slice = raw.slice(segStart, nextSpanStart);
+  const leadingMatch = slice.match(/^(?:(?:нет ответа|unanswered|верно|неверно|correct|incorrect)\s+)+/iu);
+  const offset = leadingMatch ? leadingMatch[0].length : 0;
+  const body = slice.slice(offset);
+  const delimRe = /(?:^|\s)(?:нет ответа|unanswered)(?=\s|$)/giu;
+  const matches = [];
+  let match;
+  while ((match = delimRe.exec(body)) !== null) {
+    matches.push({ start: match.index, end: match.index + match[0].length });
+  }
+  if (matches.length >= runLen) {
+    const splitEnd = offset + matches[runLen - 1].end;
+    const after = slice.slice(splitEnd).trim();
+    if (after.length >= 5) return segStart + splitEnd;
+  }
+
+  return nextSpanStart;
+}
+
+function splitOptionlessByPrompts(slice, runFields) {
+  if (!slice || runFields.length <= 1) return null;
+  const starts = [0];
+  let cursor = 0;
+  for (let j = 1; j < runFields.length; j++) {
+    const prompt = typeof runFields[j]?.prompt === 'string' ? normalizeText(runFields[j].prompt) : '';
+    if (prompt.length < 5) return null;
+    const idx = slice.indexOf(prompt, cursor + 1);
+    if (idx === -1) return null;
+    starts.push(idx);
+    cursor = idx + prompt.length;
+  }
+  const parts = starts.map((start, idx) =>
+    slice.slice(start, idx + 1 < starts.length ? starts[idx + 1] : slice.length).trim()
+  );
+  return parts.every(part => part.length >= 5) ? parts : null;
+}
+
 function extractFieldSegments(question) {
   const fields = Array.isArray(question.fields) ? question.fields : [];
   const raw = normalizeText(question.text);
@@ -423,13 +471,15 @@ function extractFieldSegments(question) {
     } else {
       let runEnd = i + 1;
       while (runEnd < fields.length && spans[runEnd].firstStart === -1) runEnd++;
-      const segEnd = runEnd < fields.length ? spans[runEnd].firstStart : raw.length;
-      const slice = raw.slice(segStart, segEnd).trim();
       const runLen = runEnd - i;
+      const segEnd = runEnd < fields.length
+        ? findOptionlessEnd(raw, segStart, fields[runEnd], spans[runEnd].firstStart, runLen)
+        : raw.length;
+      const slice = raw.slice(segStart, segEnd).trim();
       if (runLen === 1) {
         segments[i] = { text: slice, shared: false };
       } else {
-        const parts = splitOptionlessSlice(slice, runLen);
+        const parts = splitOptionlessSlice(slice, runLen) || splitOptionlessByPrompts(slice, fields.slice(i, runEnd));
         if (parts) {
           for (let j = 0; j < runLen; j++) {
             segments[i + j] = { text: parts[j], shared: false };
@@ -532,9 +582,31 @@ function resolvedKey(field, values) {
   return JSON.stringify([...values].sort());
 }
 
-function resolveCandidates(field, candidates) {
+function extractNumericParams(value) {
+  const norm = normalizeText(value);
+  const params = new Set();
+  const re = /(?<![\p{L}\p{N}])([\p{L}][\p{L}\p{N}_]{0,5})\s*=\s*(-?\d+(?:[.,]\d+)?)/gu;
+  let match;
+  while ((match = re.exec(norm)) !== null) {
+    params.add(`${match[1]}=${match[2].replace(',', '.')}`);
+  }
+  return params;
+}
+
+function hasUnmatchedNumericParams(sourceText, candidateText) {
+  const sourceParams = extractNumericParams(sourceText);
+  if (!sourceParams.size) return false;
+  const candidateParams = extractNumericParams(candidateText);
+  for (const param of sourceParams) {
+    if (!candidateParams.has(param)) return true;
+  }
+  return false;
+}
+
+function resolveCandidates(field, candidates, contextText = '') {
   const resolved = [];
   for (const candidate of candidates) {
+    if (contextText && hasUnmatchedNumericParams(contextText, candidate.entry.question)) continue;
     const values = resolveField(field, candidate.entry.answers);
     if (values !== null) {
       resolved.push({ key: resolvedKey(field, values), values });
@@ -577,15 +649,16 @@ export function matchQuestions(questions, entries) {
 
     for (let i = 0; i < fields.length; i++) {
       const field = fields[i];
+      const seg = segments[i] || { text: question.text, shared: false };
+      const paramContext = seg.text || '';
       let values = null;
 
       if (typeof field.prompt === 'string' && field.prompt.trim()) {
-        const { candidates, strong } = findCandidatesForPrompt(field.prompt, indexed, byExact);
-        values = resolveCandidates(field, candidates, strong);
+        const { candidates } = findCandidatesForPrompt(field.prompt, indexed, byExact);
+        values = resolveCandidates(field, candidates, paramContext);
       }
 
       if (values === null) {
-        const seg = segments[i] || { text: question.text, shared: false };
         if (seg.shared) {
           let clusters = sharedClusterCache.get(seg.text);
           if (!clusters) {
@@ -598,11 +671,11 @@ export function matchQuestions(questions, entries) {
             sharedClusterCache.set(seg.text, clusters);
           }
           if (clusters.length === seg.runLength) {
-            values = resolveCandidates(field, clusters[seg.runIndex].candidates, true);
+            values = resolveCandidates(field, clusters[seg.runIndex].candidates, paramContext);
           }
         } else {
-          const { candidates, strong } = findCandidatesForPrompt(seg.text || question.text, indexed, byExact);
-          values = resolveCandidates(field, candidates, strong);
+          const { candidates } = findCandidatesForPrompt(seg.text || question.text, indexed, byExact);
+          values = resolveCandidates(field, candidates, paramContext);
         }
       }
 
