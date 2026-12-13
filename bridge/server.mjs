@@ -448,14 +448,36 @@ export async function createBridge(options = {}) {
           return send(res,200,publicProvider(provider));
         }
       }
-      const providerRoute=url.pathname.match(/^\/providers\/([a-f0-9-]{36})\/remove$/);
+      const providerRoute=url.pathname.match(/^\/providers\/([a-f0-9-]{36})\/(remove|update)$/);
       if(req.method==='POST'&&providerRoute){
-        const [,id]=providerRoute;
+        const [,id,action]=providerRoute;
+        if(action==='remove'){
+          await mutate(async()=>{
+            if([...jobs.values()].some(job=>job.request.providerId===id&&!terminal.has(job.status)))throw Error('Сначала завершите или отмените задания этого профиля.');
+            await saveProviders(providers.filter(provider=>provider.id!==id));
+          });
+          return send(res,200,{ok:true});
+        }
+        const body=JSON.parse((await readBody(32768)).toString('utf8'));
+        let updated;
         await mutate(async()=>{
-          if([...jobs.values()].some(job=>job.request.providerId===id&&!terminal.has(job.status)))throw Error('Сначала завершите или отмените задания этого профиля.');
-          await saveProviders(providers.filter(provider=>provider.id!==id));
+          const index=providers.findIndex(provider=>provider.id===id);
+          if(index<0)throw Error('Профиль нейросети не найден.');
+          const existing=providers[index];
+          if(body?.type&&body.type!==existing.type)throw Error('Тип подключения нельзя изменить.');
+          const next=providerProfile({
+            ...body,
+            type:existing.type,
+            apiKey:body?.apiKey?.trim()?body.apiKey:existing.apiKey,
+            configFile:body?.configFile?.trim()?body.configFile:existing.configFile,
+          });
+          next.id=existing.id;
+          const copy=[...providers];
+          copy[index]=next;
+          await saveProviders(copy);
+          updated=next;
         });
-        return send(res,200,{ok:true});
+        return send(res,200,publicProvider(updated));
       }
       if(url.pathname==='/banks'){
         if(req.method==='GET')return send(res,200,banks.list({courseURL:url.searchParams.get('courseURL')||''}));

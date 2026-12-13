@@ -298,6 +298,7 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     if (m.type === 'HEALTH' && popup) return bridge('/health');
     if (m.type === 'PROVIDERS' && popup) return bridge('/providers');
     if (m.type === 'ADD_PROVIDER' && popup) return bridge('/providers','POST',m.profile);
+    if (m.type === 'UPDATE_PROVIDER' && popup && /^[a-f0-9-]{36}$/.test(m.providerId)) return bridge('/providers/'+m.providerId+'/update','POST',m.profile);
     if (m.type === 'REMOVE_PROVIDER' && popup && /^[a-f0-9-]{36}$/.test(m.providerId)) return bridge('/providers/'+m.providerId+'/remove','POST',{});
     if (m.type === 'BANKS' && popup) {
       const state = id ? await readState(id) : {};

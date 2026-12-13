@@ -54,8 +54,8 @@ export function providerProfile(input) {
   return profile;
 }
 
-export function publicProvider({id,name,type,model,account,endpoint}) {
-  return {id,name,type,model,account,endpoint};
+export function publicProvider({id,name,type,model,account,endpoint,apiKey,configFile}) {
+  return {id,name,type,model,account,endpoint,hasApiKey:Boolean(apiKey),hasConfigFile:Boolean(configFile)};
 }
 
 function command(executable,args,{dir,signal,input}) {

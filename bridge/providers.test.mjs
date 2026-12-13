@@ -142,3 +142,40 @@ test('openai-compatible provider accepts private LAN HTTP endpoints and strips t
     fetcher:async()=>Response.json({choices:[{message:{content:'<think>reasoning</think>\n'+JSON.stringify(response)}}]})});
   assert.equal(result.code,0,result.text);
 });
+
+test('providers can be updated in place while keeping type and existing secret when omitted',async t=>{
+  const dataDir=await workspace(t);
+  const extensionId='b'.repeat(32);
+  const bridge=await createBridge({dataDir,extensionId,pollMs:999999});
+  const port=await bridge.listen(0);
+  try{
+    const api=async(route,body)=>{
+      const request=await fetch('http://127.0.0.1:'+port+route,{
+        method:body?'POST':'GET',headers:{Authorization:'Bearer '+bridge.config.token,'Content-Type':'application/json'},
+        body:body?JSON.stringify(body):undefined
+      });
+      return {status:request.status,value:await request.json()};
+    };
+    const created=(await api('/providers',{
+      type:'openai-compatible',name:'Old Name',model:'model-a',endpoint:'https://ai.example/v1',apiKey:'secret-1'
+    })).value;
+    assert.equal(created.hasApiKey,true);
+    const badType=await api('/providers/'+created.id+'/update',{
+      type:'codex',name:'Changed Type',model:'model-b',endpoint:'https://ai.example/v1'
+    });
+    assert.equal(badType.status,400);
+    const updated=await api('/providers/'+created.id+'/update',{
+      type:'openai-compatible',name:'New Name',model:'model-b',endpoint:'https://ai.example/v2',apiKey:''
+    });
+    assert.equal(updated.status,200);
+    assert.equal(updated.value.id,created.id);
+    assert.equal(updated.value.name,'New Name');
+    assert.equal(updated.value.model,'model-b');
+    assert.equal(updated.value.endpoint,'https://ai.example/v2/chat/completions');
+    assert.equal(updated.value.hasApiKey,true);
+    const persisted=JSON.parse(await fs.readFile(path.join(dataDir,'providers.json'),'utf8'));
+    assert.equal(persisted.length,1);
+    assert.equal(persisted[0].id,created.id);
+    assert.equal(persisted[0].apiKey,'secret-1');
+  }finally{await bridge.close();}
+});

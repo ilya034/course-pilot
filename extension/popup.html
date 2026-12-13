@@ -1,18 +1,17 @@
 <!doctype html><html lang="ru"><meta charset="utf-8"><title>Course Pilot</title><link rel="stylesheet" href="popup.css">
 <body><div class="top-head"><h1>Course Pilot <small id="version"></small></h1><button id="openTab" type="button" title="Открыть панель в отдельной вкладке" hidden>↗ Во вкладке</button></div>
-<details><summary>Подключение</summary><p>ID расширения: <code id="extensionId"></code></p>
-<label>Токен из окна локального моста<input id="token" type="password" autocomplete="off"></label><button id="save">Подключить</button></details><p id="connection" role="status"></p>
+<section id="connectionSection">
+  <div class="section-head"><span class="section-title">Подключение</span></div>
+  <p class="hint">ID расширения: <code id="extensionId"></code></p>
+  <label>Токен из окна локального моста<input id="token" type="password" autocomplete="off"></label>
+  <button id="save" type="button">Подключить</button>
+  <p id="connection" role="status"></p>
+</section>
 <label for="provider">Нейросеть</label>
 <select id="provider"><option value="">Не выбрана</option></select>
 <p id="providerStatus" class="hint" role="status"></p>
-<div class="buttons"><button id="addProvider" type="button">Добавить нейросеть</button><button id="removeProvider" type="button" disabled>Удалить выбранную</button></div>
+<div class="buttons"><button id="addProvider" type="button">Добавить</button><button id="editProvider" type="button" disabled>Редактировать</button><button id="removeProvider" type="button" disabled>Удалить</button></div>
 <form id="providerForm" hidden>
-  <div id="mcpFields">
-    <label>Адрес MCP-моста<input id="mcpEndpoint" type="url" value="http://127.0.0.1:17863/mcp"></label>
-  </div>
-  <label>Название нейросети<input id="providerName" maxlength="80" placeholder="Например, Claude"></label>
-  <details>
-  <summary>Дополнительные настройки</summary>
   <label>Тип подключения<select id="providerType">
     <option value="mcp">MCP</option>
     <option value="codex">Codex CLI</option>
@@ -21,17 +20,20 @@
     <option value="gemini-browser">Gemini · браузер через Argon Bridge</option>
     <option value="openai-compatible">Своя модель · OpenAI-совместимый API</option>
   </select></label>
+  <label>Название нейросети<input id="providerName" maxlength="80" placeholder="Например, Claude"></label>
+  <div id="mcpFields">
+    <label>Адрес MCP-моста<input id="mcpEndpoint" type="url" value="http://127.0.0.1:17863/mcp"></label>
+  </div>
+  <div id="apiFields" hidden>
+    <label>Адрес API<input id="providerEndpoint" type="url" placeholder="https://example.com/v1"></label>
+  </div>
   <label id="modelOverride">Идентификатор модели<input id="providerModel" maxlength="160" placeholder="По умолчанию в подключённом сервисе"></label>
   <div id="argonFields" hidden>
     <label>Аккаунт Gemini<select id="providerAccount"><option value="0">1</option><option value="1">2</option><option value="2">3</option></select></label>
     <label>Путь к config.json Argon Bridge<input id="providerConfig" placeholder="По умолчанию ArgonBridge\config.json в профиле Windows"></label>
   </div>
-  <div id="apiFields" hidden>
-    <label>Адрес API<input id="providerEndpoint" type="url" placeholder="https://example.com/v1"></label>
-  </div>
   <label id="apiKeyField">Токен моста или ключ API (если требуется)<input id="providerKey" type="password" autocomplete="off"></label>
-  </details>
-  <div class="buttons"><button type="submit">Сохранить профиль</button><button id="closeProvider" type="button">Отмена</button></div>
+  <div class="buttons"><button id="saveProvider" type="submit">Сохранить профиль</button><button id="closeProvider" type="button">Отмена</button></div>
 </form>
 <section id="banksSection">
   <div class="section-head"><span class="section-title">Базы ответов</span><button id="addBank" type="button">Добавить базу</button></div>

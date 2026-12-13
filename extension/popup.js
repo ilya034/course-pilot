@@ -1,5 +1,7 @@
 const $=id=>document.getElementById(id);
 let tabId, tabURL, tabTitle='', courseURL='', currentCourseKey=null, isPopup=true, actionError='', pending=false;
+let providersList=[], editingProviderId=null;
+const defaultConfigPlaceholder='По умолчанию ArgonBridge\\config.json в профиле Windows';
 const options=['autoNext','autoSubmit','makeFiles','rememberLectures'];
 async function send(type,extra={}){const r=await chrome.runtime.sendMessage({type,tabId,...extra});if(r?.error||!r?.data)throw Error(r?.error||'Фоновый процесс не ответил. Перезагрузите расширение.');return r.data;}
 async function checkBridge(){
@@ -14,10 +16,13 @@ async function loadProviders(){
   const select=$('provider');
   try{
     const {providers}=await send('PROVIDERS');
+    providersList=providers;
     const placeholder=new Option(providers.length?'Выберите нейросеть':'Список пуст','');
     select.replaceChildren(placeholder,...providers.map(profile=>new Option(profile.name+(profile.model&&profile.model!==profile.name?' · '+profile.model:''),profile.id)));
     select.value=providers.some(profile=>profile.id===providerId)?providerId:'';
+    $('editProvider').disabled=!select.value;
     $('removeProvider').disabled=!select.value;
+    if(editingProviderId&&!providers.some(profile=>profile.id===editingProviderId))closeProviderForm();
     $('providerStatus').textContent=providers.length?'':'Необязательно, если подключена база ответов (ненайденные вопросы будут пропущены).';
   }catch(e){$('providerStatus').textContent=e.message;}
 }
@@ -32,25 +37,67 @@ function configureProviderForm(){
   $('providerName').required=kind==='mcp';
   $('providerModel').required=kind==='openai-compatible';
   $('providerEndpoint').required=kind==='openai-compatible';
-  if(kind!=='mcp'){const details=$('providerForm').querySelector('details');if(details)details.open=true;}
+}
+function closeProviderForm(){
+  editingProviderId=null;
+  $('providerType').disabled=false;
+  $('providerKey').placeholder='';
+  $('providerConfig').placeholder=defaultConfigPlaceholder;
+  $('providerForm').reset();
+  $('providerForm').hidden=true;
+}
+function openProviderForm(profile=null){
+  $('providerForm').reset();
+  if(profile){
+    editingProviderId=profile.id;
+    $('providerType').value=profile.type;
+    $('providerType').disabled=true;
+    configureProviderForm();
+    $('providerName').value=profile.name||'';
+    $('providerModel').value=profile.model||'';
+    $('mcpEndpoint').value=profile.type==='mcp'?(profile.endpoint||'http://127.0.0.1:17863/mcp'):'http://127.0.0.1:17863/mcp';
+    $('providerEndpoint').value=profile.type==='openai-compatible'?(profile.endpoint||''):'';
+    $('providerAccount').value=String(profile.account??0);
+    $('providerConfig').value='';
+    $('providerConfig').placeholder=profile.hasConfigFile?'Сохранён (оставьте пустым, чтобы не менять)':defaultConfigPlaceholder;
+    $('providerKey').value='';
+    $('providerKey').placeholder=profile.hasApiKey?'Сохранён (оставьте пустым, чтобы не менять)':'';
+    $('saveProvider').textContent='Обновить профиль';
+    $('providerForm').hidden=false;
+    $('providerName').focus();
+    return;
+  }
+  editingProviderId=null;
+  $('providerType').disabled=false;
+  configureProviderForm();
+  $('providerConfig').placeholder=defaultConfigPlaceholder;
+  $('providerKey').placeholder='';
+  $('saveProvider').textContent='Сохранить профиль';
+  $('providerForm').hidden=false;
+  $('providerType').focus();
 }
 function bindProviders(){
   $('provider').onchange=async()=>{
     const providerId=$('provider').value;
     await chrome.storage.local.set({providerId});
+    $('editProvider').disabled=!providerId;
     $('removeProvider').disabled=!providerId;
+    if(!$('providerForm').hidden&&editingProviderId){
+      const profile=providersList.find(item=>item.id===providerId);
+      if(profile)openProviderForm(profile);
+      else closeProviderForm();
+    }
   };
-  $('addProvider').onclick=()=>{
-    $('providerForm').reset();
-    configureProviderForm();
-    $('providerForm').hidden=false;
-    $('providerName').focus();
+  $('addProvider').onclick=()=>openProviderForm(null);
+  $('editProvider').onclick=()=>{
+    const profile=providersList.find(item=>item.id===$('provider').value);
+    if(profile)openProviderForm(profile);
   };
-  $('closeProvider').onclick=()=>{$('providerForm').reset();$('providerForm').hidden=true;};
+  $('closeProvider').onclick=closeProviderForm;
   $('providerType').onchange=configureProviderForm;
   $('providerForm').onsubmit=async event=>{
     event.preventDefault();
-    const button=event.submitter||$('providerForm').querySelector('[type="submit"]');
+    const button=event.submitter||$('saveProvider');
     button.disabled=true;
     const type=$('providerType').value;
     const profile={type,name:$('providerName').value.trim()||$('providerType').selectedOptions[0].textContent};
@@ -59,9 +106,11 @@ function bindProviders(){
     if(type==='openai-compatible')Object.assign(profile,{endpoint:$('providerEndpoint').value,apiKey:$('providerKey').value});
     if(type==='gemini-browser')Object.assign(profile,{account:Number($('providerAccount').value),configFile:$('providerConfig').value.trim()});
     try{
-      const {id}=await send('ADD_PROVIDER',{profile});
+      const {id}=editingProviderId
+        ? await send('UPDATE_PROVIDER',{providerId:editingProviderId,profile})
+        : await send('ADD_PROVIDER',{profile});
       await chrome.storage.local.set({providerId:id});
-      $('providerForm').reset();$('providerForm').hidden=true;
+      closeProviderForm();
       await loadProviders();
     }catch(error){$('providerStatus').textContent=error.message;$('providerStatus').scrollIntoView?.({block:'nearest'});}
     finally{button.disabled=false;}
@@ -71,6 +120,7 @@ function bindProviders(){
     if(!providerId)return;
     try{
       await send('REMOVE_PROVIDER',{providerId});
+      if(editingProviderId===providerId)closeProviderForm();
       await chrome.storage.local.remove('providerId');
       await loadProviders();
     }catch(error){$('providerStatus').textContent=error.message;$('providerStatus').scrollIntoView?.({block:'nearest'});}
