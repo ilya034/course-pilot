@@ -411,7 +411,7 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
           }catch{}
         }
       }
-      if(!frame&&(!m.action||m.action==='completion')){
+      if(!frame&&!m.action){
         frame=await recoverEdxFrame(id,pageURL,m.expectedURL,state.runGeneration);
       }
       if(!frame)return {pending:true,reason:'frame_not_registered'};

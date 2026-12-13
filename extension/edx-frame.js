@@ -13,10 +13,6 @@
     if(sender.id!==chrome.runtime.id||sender.tab||message.type!=='EDX_FRAME_READ'||message.frameURL!==location.href)return;
     (async()=>{
       const gate=A.gate();
-      if(message.action==='completion'){
-        if(gate&&gate!=='Автоматическое прохождение приостановлено на разделе практического применения оружия.')return {gate};
-        return {completed:A.assessmentComplete()};
-      }
       if(gate)return {gate};
       if(A.assessmentComplete())return {completed:true};
       const snapshot=A.scan({includeContext:message.includeContext});

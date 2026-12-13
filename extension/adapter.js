@@ -294,12 +294,7 @@
     return all('form input[type="submit"],form button[type="submit"]').find(el=>visible(el)&&/отправить всё|отправить все|submit all/i.test(el.value||text(el)));
   }
   function gate(document=globalThis.document,location=globalThis.location) {
-    const lessonHeading=document.querySelector('main h1,#region-main h1,#main h1,.unit-title');
-    const lessonTopic=(document.title||'')+' '+text(lessonHeading);
     const path=String(location?.pathname||'').replace(/%(?:2B|3A)/gi,value=>value.toLowerCase()==='%2b'?'+':':');
-    if(/огнев(?:ая|ой|ую) подготовк|(?:снаряжение|снаряжать) магазин|(?:разборк|сборк)[аиу] (?:автомат|пистолет)|firearms training|weapons handling/i.test(lessonTopic)){
-      return 'Автоматическое прохождение приостановлено на разделе практического применения оружия.';
-    }
     if (document.querySelector('input[type="password"]')) return 'Требуется вход или пароль теста';
     if (all('iframe',document).some(el=>visible(el)&& /recaptcha|hcaptcha|proctor|exammonitor/i.test(el.src))) return 'CAPTCHA или прокторинг: требуется участие пользователя';
     if (all('input[name*="quizpassword"],.quizaccess_proctoring,.safeexambrowser',document).some(visible)) return 'Защищённый тест: требуется участие пользователя';

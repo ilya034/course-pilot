@@ -483,10 +483,6 @@ test('OpenEdu recognizes a labeled next-section control',async()=>{
   assert.equal(a.nextControl(),next);
 });
 
-test('a practical weapons lesson is paused before automation',async()=>{
-  const a=await adapter({document:{title:'Аннотация | Огневая подготовка из стрелкового оружия',querySelector:()=>null}});
-  assert.match(a.gate(),/приостановлено/);
-});
 test('OpenEdu only reads the registered frame for the current unit',async()=>{
   const id='block-v1:test+ABC+2026+type@vertical+block@unit';
   const url='https://apps.openedu.ru/learning/course/course-v1:test+ABC+2026/'+id;

@@ -382,8 +382,7 @@
       if(!watchingCompletion){startURL=null;return;}
       if(state.scormChild)return;
       const gate=A.gate();
-      const manualGate=gate==='Автоматическое прохождение приостановлено на разделе практического применения оружия.';
-      if(gate&&!manualGate){await pause(gate);return;}
+      if(gate){await pause(gate);return;}
       if(pageURL!==sessionURL){
         sessionURL=pageURL;mountedAt=Date.now();frameWaitSince=null;
         previousFrameURL=activeFrameURL;activeFrameURL=null;
@@ -404,16 +403,6 @@
       const beforeSync=state;
       const generic=state.generic===true&&!N.moodlePage?.(location.href)&&N.scopeOf?.(location.href)?.type!=='edx';
       if(!generic&&!state.externalCourseURL)state=await syncCourse(state);
-      if(manualGate){
-        if(!settings.autoNext){await pause(gate);return;}
-        const currentURL=location.href;
-        const expectedURL=unitFrame()?.src;
-        const completion=expectedURL?await send('EDX_UNIT',{expectedURL,action:'completion'}):null;
-        if(location.href!==currentURL||(expectedURL&&unitFrame()?.src!==expectedURL))return;
-        if(!generic&&(A.assessmentComplete()||completion?.completed)){await advance(state,settings);return;}
-        await report('Выполните этот раздел вручную. После подтверждения Course Pilot откроет следующий раздел.');
-        return;
-      }
       if(practicum){
         const next=A.practicumNext();
         if(next){
