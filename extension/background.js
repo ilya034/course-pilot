@@ -290,6 +290,16 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
     if (m.type === 'PROVIDERS' && popup) return bridge('/providers');
     if (m.type === 'ADD_PROVIDER' && popup) return bridge('/providers','POST',m.profile);
     if (m.type === 'REMOVE_PROVIDER' && popup && /^[a-f0-9-]{36}$/.test(m.providerId)) return bridge('/providers/'+m.providerId+'/remove','POST',{});
+    if (m.type === 'BANKS' && popup) {
+      const state = id ? await readState(id) : {};
+      const courseURL = m.courseURL || state.courseURL || '';
+      return bridge('/banks' + (courseURL ? '?courseURL=' + encodeURIComponent(courseURL) : ''));
+    }
+    if (m.type === 'ADD_BANK' && popup) return bridge('/banks','POST',m.bank);
+    if (m.type === 'LINK_BANK' && popup && /^[a-f0-9-]{36}$/.test(m.bankId)) {
+      return bridge('/banks/'+m.bankId+'/link','POST',{courseURL:m.courseURL,courseTitle:m.courseTitle,linked:m.linked!==false});
+    }
+    if (m.type === 'REMOVE_BANK' && popup && /^[a-f0-9-]{36}$/.test(m.bankId)) return bridge('/banks/'+m.bankId+'/remove','POST',{});
     if(m.type==='AUDIO_ARM'&&popup){
       const tab=await chrome.tabs.get(id);if(!await courseAccess(tab.url))throw Error('Откройте учебную вкладку');
       if((await readState(id)).manualCombatUnit)throw Error('Откройте доступный раздел, чтобы снова включить запись.');
@@ -486,9 +496,9 @@ chrome.runtime.onMessage.addListener((m,sender,reply) => {
       const sameOriginCourse=!generic&&courseURL&&scopeOf(courseURL)?.origin===new URL(url).origin;
       const page={...m.page,url,...(sameOriginCourse?{courseURL}:{})};
       const {providerId}=await chrome.storage.local.get('providerId');
-      if(!/^[a-f0-9-]{36}$/.test(providerId||''))throw Error('Добавьте и выберите нейросеть в Course Pilot, затем нажмите «Запустить».');
-      const requestKey = [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify({page,kind:m.kind,generic,providerId,generation:state.generation||''}))))].map(b=>b.toString(16).padStart(2,'0')).join('');
-      const result = await bridge('/jobs','POST',{kind:m.kind,page,generic,providerId,idempotencyKey:requestKey});
+      const validProviderId=/^[a-f0-9-]{36}$/.test(providerId||'')?providerId:undefined;
+      const requestKey = [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify({page,kind:m.kind,generic,providerId:validProviderId||'',generation:state.generation||''}))))].map(b=>b.toString(16).padStart(2,'0')).join('');
+      const result = await bridge('/jobs','POST',{kind:m.kind,page,generic,...(validProviderId?{providerId:validProviderId}:{}),idempotencyKey:requestKey});
       const job = result.job || result;
       await writeState(id,{jobId:job.id,fingerprint:m.fingerprint,pageURL:practicumLessonURL(url)||m.page.url,applied:false,acted:null,suggestions:m.suggestions||[],filteredUnreadable:m.filteredUnreadable===true,message:'Задание передано: '+(job.providerName||'выбранная нейросеть')});
       return job;

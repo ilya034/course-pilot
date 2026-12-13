@@ -6,6 +6,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {canonicalURL,createLearning,validateLocation} from './learning.mjs';
+import {createBankStore} from './banks.mjs';
 import {providerProfile,publicProvider,runProvider} from './providers.mjs';
 import {bridgeRPC} from './mcp.mjs';
 
@@ -253,6 +254,7 @@ export async function createBridge(options = {}) {
     providers=next;
   }
   const learning=await createLearning({dataDir:path.join(dataDir,'learning'),modelDir:path.join(dataDir,'models'),...(options.transcriber?{transcriber:options.transcriber}:{})});
+  const banks=await createBankStore({dataDir:path.join(dataDir,'banks')});
   const origin = `chrome-extension://${config.extensionId}`;
   const jobs = new Map();
   for (const entry of await fs.readdir(path.join(dataDir, 'jobs'))) {
@@ -326,12 +328,16 @@ export async function createBridge(options = {}) {
       timeout.unref();
       try {
         const proxy=provider.type==='codex'&&job.request.page.url.startsWith('https://practicum.yandex.ru/')?practicumCodexProxy:undefined;
-        const args={dir,job,schemaPath,signal:controller.signal,proxy,
+        const bankIds=new Set((job.bankAnswers||[]).map(a=>a.id));
+        const llmJob=bankIds.size
+          ? {...job,request:{...job.request,page:{...job.request.page,questions:job.request.page.questions.filter(q=>!bankIds.has(q.id))}}}
+          : job;
+        const args={dir,job:llmJob,schemaPath,signal:controller.signal,proxy,
           useSystemRoute:provider.type==='codex'&&codexUseSystemRoute&&!proxy,
           onThread:async id=>{job.threadId=id;await save(job);}};
         const run=options.runner?await options.runner(args):provider.type==='codex'
-          ? await codexRunner({...args,job:{...job,providerModel:provider.model}})
-          : await (options.providerRunner||runProvider)({...args,provider,prompt:promptFor(job,{textOnly:true}),
+          ? await codexRunner({...args,job:{...llmJob,providerModel:provider.model}})
+          : await (options.providerRunner||runProvider)({...args,provider,prompt:promptFor(llmJob,{textOnly:true}),
             onRemoteTask:async id=>{job.remoteTaskId=id;await save(job);}});
         if(controller.signal.aborted && job.status!=='cancelled' && !stopping)throw controller.signal.reason;
         if (job.status === 'cancelled' || stopping) return;
@@ -351,10 +357,17 @@ export async function createBridge(options = {}) {
           delete job.remoteTaskId;
         } else {
           const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
+          if (bankIds.size && Array.isArray(result?.answers)) {
+            const llmOnly = result.answers.filter(a => !bankIds.has(a?.id));
+            result.answers = [...job.bankAnswers, ...llmOnly];
+          }
           const validated = await validateResult(result, job.request, dir);
           if (job.status === 'cancelled' || stopping) return;
           job.result = validated;
-          job.status = job.result.status; job.message = job.result.message;
+          job.status = job.result.status;
+          job.message = bankIds.size && job.result.status === 'ready'
+            ? `База ответов (${bankIds.size}) + ${provider.name} (${job.request.page.questions.length - bankIds.size})`
+            : job.result.message;
         }
       } catch (e) {
         if (job.status !== 'cancelled' && !stopping) { job.status = 'error'; job.message = String((controller.signal.aborted?controller.signal.reason:e).message).slice(0, 1000); }
@@ -379,7 +392,7 @@ export async function createBridge(options = {}) {
       const expected = Buffer.from(`Bearer ${config.token}`);
       if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return send(res, 401, { error: 'Invalid bridge token' });
       const url = new URL(req.url, 'http://127.0.0.1');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, version: '1.3.0', capabilities:['course-memory','local-transcription','model-profiles','mcp-models'],queue: [...jobs.values()].filter(j => !terminal.has(j.status)).length });
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, version: '1.3.0', capabilities:['course-memory','local-transcription','model-profiles','mcp-models','answer-banks'],queue: [...jobs.values()].filter(j => !terminal.has(j.status)).length });
       const readBody=async(max=1024*1024)=>{const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>max)throw Error('Request too large');chunks.push(chunk);}return Buffer.concat(chunks);};
       if(url.pathname==='/mcp'){
         if(req.method!=='POST')return send(res,405,{error:'Use POST for MCP requests'});
@@ -424,6 +437,18 @@ export async function createBridge(options = {}) {
         });
         return send(res,200,{ok:true});
       }
+      if(url.pathname==='/banks'){
+        if(req.method==='GET')return send(res,200,banks.list({courseURL:url.searchParams.get('courseURL')||''}));
+        if(req.method==='POST')return send(res,200,await banks.add(JSON.parse((await readBody(36*1024*1024)).toString('utf8'))));
+        return send(res,405,{error:'Method not allowed'});
+      }
+      const bankRoute=url.pathname.match(/^\/banks\/([a-f0-9-]{36})\/(link|remove)$/);
+      if(req.method==='POST'&&bankRoute){
+        const [,bankId,action]=bankRoute;
+        if(action==='remove')return send(res,200,await banks.remove(bankId));
+        const body=JSON.parse((await readBody(32768)).toString('utf8'));
+        return send(res,200,await banks.setCourseLink({courseURL:body.courseURL,courseTitle:body.courseTitle,bankId,linked:body.linked!==false}));
+      }
       if(req.method==='POST'&&url.pathname==='/learning/notes')return send(res,200,await learning.putNote(JSON.parse((await readBody()).toString('utf8'))));
       if(req.method==='GET'&&url.pathname==='/learning/notes')return send(res,200,{notes:await learning.listNotes(url.searchParams.get('courseURL'))});
       if(req.method==='POST'&&url.pathname==='/recordings')return send(res,200,await learning.createRecording(JSON.parse((await readBody()).toString('utf8'))));
@@ -443,15 +468,27 @@ export async function createBridge(options = {}) {
         const job = await mutate(async () => {
           const prior = [...jobs.values()].find(j => j.request.idempotencyKey === input.idempotencyKey);
           if (prior) { if ((prior.inputHash||crypto.createHash('sha256').update(JSON.stringify(prior.request)).digest('hex'))!==inputHash) throw new Error('Idempotency key reused for different input'); return prior; }
+          const bankMatch = input.kind === 'answers' ? await banks.matchPage(input.page) : null;
+          const allFromBank = !!(bankMatch && input.page.questions.length > 0 && bankMatch.unmatched.length === 0 && bankMatch.matched.length === input.page.questions.length);
+          if (allFromBank) {
+            const id = crypto.randomUUID();
+            const dir = path.join(dataDir, 'jobs', id);
+            await fs.mkdir(path.join(dir, 'artifacts'), { recursive: true });
+            const message = `Ответы найдены в локальной базе (${bankMatch.matched.length}/${input.page.questions.length})`;
+            const validated = await validateResult({ status: 'ready', message, answers: bankMatch.matched, files: [] }, input, dir);
+            const created = { id, request: input, inputHash, providerName: 'База ответов', status: 'ready', attempts: 1, createdAt: now(), message, result: validated };
+            await save(created); jobs.set(created.id, created); return created;
+          }
           const provider=providers.find(item=>item.id===input.providerId);
           if(!provider)throw Error('Добавьте и выберите нейросеть в Course Pilot.');
           if ([...jobs.values()].filter(j => !terminal.has(j.status)).length >= 50) throw new Error('Queue is full');
           const memory=input.page.courseURL?await learning.getContext(input.page.courseURL,input.page.questions.map(q=>q.text).join('\n')):'';
           const request=memory?{...input,page:{...input.page,context:input.page.context+'\n\n'+memory}}:input;
-          const created = { id: crypto.randomUUID(), request, inputHash, providerName:provider?.name||'Codex', status: 'queued', attempts: 0, createdAt: now(), message: 'В очереди' };
+          const bankAnswers = bankMatch?.matched?.length ? bankMatch.matched : undefined;
+          const created = { id: crypto.randomUUID(), request, inputHash, providerName:provider?.name||'Codex', status: 'queued', attempts: 0, createdAt: now(), message: bankAnswers ? `В очереди (из базы: ${bankAnswers.length}/${input.page.questions.length})` : 'В очереди', ...(bankAnswers ? { bankAnswers } : {}) };
           await save(created); jobs.set(created.id, created); return created;
         });
-        send(res, 200, publicJob(job)); queueMicrotask(scheduleTick); return;
+        send(res, 200, publicJob(job)); if (!terminal.has(job.status)) queueMicrotask(scheduleTick); return;
       }
       const match = url.pathname.match(/^\/jobs\/([a-f0-9-]{36})(?:\/(cancel|retry)|\/files\/(\d+))?$/);
       const job = match && jobs.get(match[1]);
@@ -487,7 +524,7 @@ export async function createBridge(options = {}) {
   const scheduleTick = () => { tick().catch(e => console.error('Queue persistence error:', e.message)); };
   const timer = setInterval(scheduleTick, options.pollMs || 5000); timer.unref();
   return {
-    config, jobs, tick, server, learning,
+    config, jobs, tick, server, learning, banks,
     async listen(port = 17863) { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); }); if (options.autoStart !== false) queueMicrotask(scheduleTick); return server.address().port; },
     async close() {
       stopping = true; clearInterval(timer); active?.controller.abort();

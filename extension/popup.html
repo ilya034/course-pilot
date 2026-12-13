@@ -33,6 +33,17 @@
   </details>
   <div class="buttons"><button type="submit">Сохранить профиль</button><button id="closeProvider" type="button">Отмена</button></div>
 </form>
+<section id="banksSection">
+  <div class="section-head"><span class="section-title">Базы ответов</span><button id="addBank" type="button">Добавить базу</button></div>
+  <p id="bankStatus" class="hint" role="status"></p>
+  <form id="bankForm" hidden>
+    <label>Файл базы (.docx или .json)<input id="bankFile" type="file" accept=".docx,.json" required></label>
+    <label>Название базы<input id="bankName" maxlength="120" placeholder="По умолчанию имя файла"></label>
+    <label><input type="checkbox" id="bankBindCourse" checked> Привязать к текущему курсу</label>
+    <div class="buttons"><button type="submit">Сохранить базу</button><button id="closeBank" type="button">Отмена</button></div>
+  </form>
+  <div id="bankList"></div>
+</section>
 <label><input type="checkbox" id="autoNext"> Переходить к следующей лекции или заданию</label>
 <label><input type="checkbox" id="rememberLectures"> Запоминать текстовые лекции курса</label>
 <label><input type="checkbox" id="makeFiles"> Готовить и прикреплять файлы</label>

@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id);
-let tabId, tabURL, actionError='', pending=false;
+let tabId, tabURL, tabTitle='', courseURL='', actionError='', pending=false;
 const options=['autoNext','autoSubmit','makeFiles','rememberLectures'];
 async function send(type,extra={}){const r=await chrome.runtime.sendMessage({type,tabId,...extra});if(r?.error||!r?.data)throw Error(r?.error||'Фоновый процесс не ответил. Перезагрузите расширение.');return r.data;}
 async function checkBridge(){
@@ -75,9 +75,103 @@ function bindProviders(){
     }catch(error){$('providerStatus').textContent=error.message;}
   };
 }
+function fileToBase64(file){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>{
+      const result=String(reader.result||'');
+      const comma=result.indexOf(',');
+      resolve(comma>=0?result.slice(comma+1):result);
+    };
+    reader.onerror=()=>reject(Error('Не удалось прочитать файл базы.'));
+    reader.readAsDataURL(file);
+  });
+}
+function activeCourseURL(){
+  return courseURL || CoursePilotNavigation.scopeOf(tabURL)?.url || CoursePilotNavigation.normalizeURL(tabURL) || '';
+}
+async function loadBanks(){
+  const list=$('bankList');
+  const status=$('bankStatus');
+  try{
+    const targetURL=activeCourseURL();
+    const {banks,courseKey,courseBankIds}=await send('BANKS',{courseURL:targetURL});
+    const linkedSet=new Set(courseBankIds||[]);
+    $('bankBindCourse').disabled=!courseKey;
+    if(!courseKey)$('bankBindCourse').checked=false;
+    if(!banks.length){
+      list.replaceChildren();
+      status.textContent='Базы не добавлены. При наличии базы поиск выполняется до обращения к нейросети.';
+      return;
+    }
+    status.textContent=courseKey
+      ? (linkedSet.size?`Для текущего курса подключено баз: ${linkedSet.size} (сначала поиск по базе, затем нейросеть)`:'Для текущего курса базы не подключены — отметьте нужную ниже.')
+      : 'Откройте страницу курса, чтобы привязать базу к курсу.';
+    list.replaceChildren(...banks.map(bank=>{
+      const row=document.createElement('div');row.className='bank-item';
+      const label=document.createElement('label');
+      const box=document.createElement('input');box.type='checkbox';
+      box.checked=linkedSet.has(bank.id);
+      box.disabled=!courseKey;
+      box.title=courseKey?'Использовать эту базу для текущего курса':'Откройте страницу курса';
+      box.onchange=async()=>{
+        box.disabled=true;
+        try{
+          await send('LINK_BANK',{bankId:bank.id,courseURL:targetURL,courseTitle:tabTitle,linked:box.checked});
+          await loadBanks();
+        }catch(error){status.textContent=error.message;box.checked=!box.checked;box.disabled=false;}
+      };
+      const meta=document.createElement('span');meta.className='bank-meta';
+      const extra=bank.skippedImagesCount?`, пропущено картинок: ${bank.skippedImagesCount}`:'';
+      meta.textContent=`${bank.name} (${bank.entriesCount} вопр.${extra})`;
+      meta.title=`${bank.fileName} — ${bank.entriesCount} вопр.${extra}`;
+      label.append(box,meta);
+      const del=document.createElement('button');del.type='button';del.className='bank-remove';del.textContent='×';del.title='Удалить базу';
+      del.onclick=async()=>{
+        del.disabled=true;
+        try{await send('REMOVE_BANK',{bankId:bank.id});await loadBanks();}
+        catch(error){status.textContent=error.message;del.disabled=false;}
+      };
+      row.append(label,del);
+      return row;
+    }));
+  }catch(error){list.replaceChildren();status.textContent=error.message;}
+}
+function bindBanks(){
+  $('addBank').onclick=()=>{
+    $('bankForm').reset();
+    $('bankBindCourse').checked=!!activeCourseURL();
+    $('bankBindCourse').disabled=!activeCourseURL();
+    $('bankForm').hidden=false;
+    $('bankFile').focus();
+  };
+  $('closeBank').onclick=()=>{$('bankForm').reset();$('bankForm').hidden=true;};
+  $('bankForm').onsubmit=async event=>{
+    event.preventDefault();
+    const file=$('bankFile').files?.[0];
+    if(!file){$('bankStatus').textContent='Выберите файл .docx или .json.';return;}
+    const button=event.submitter||$('bankForm').querySelector('[type="submit"]');
+    button.disabled=true;
+    $('bankStatus').textContent='Импортирую базу…';
+    try{
+      const contentBase64=await fileToBase64(file);
+      const bind=$('bankBindCourse').checked&&!!activeCourseURL();
+      await send('ADD_BANK',{bank:{
+        name:$('bankName').value.trim(),
+        fileName:file.name,
+        contentBase64,
+        ...(bind?{courseURL:activeCourseURL(),courseTitle:tabTitle}:{}),
+      }});
+      $('bankForm').reset();$('bankForm').hidden=true;
+      await loadBanks();
+    }catch(error){$('bankStatus').textContent=error.message;}
+    finally{button.disabled=false;}
+  };
+}
 async function refresh(){
   try{
     const {state}=await send('STATUS');
+    if(state.courseURL&&state.courseURL!==courseURL){courseURL=state.courseURL;loadBanks();}
     $('status').textContent=actionError||state.message;
     $('log').textContent=(state.log||[]).map(x=>`${new Date(x.at).toLocaleTimeString()} ${x.text}`).join('\n');
     $('start').disabled=state.running;$('stop').disabled=!state.running;
@@ -85,14 +179,15 @@ async function refresh(){
 }
 async function init(){
   const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
-  tabId=tab?.id;tabURL=tab?.url;
+  tabId=tab?.id;tabURL=tab?.url;tabTitle=tab?.title||'';
   $('extensionId').textContent=chrome.runtime.id;
   $('version').textContent=chrome.runtime.getManifest().version;
   const {token,settings}=await chrome.storage.local.get(['token','settings']);
   $('token').value=token||'';
   for(const key of options){$(key).checked=({autoNext:true,autoSubmit:false,makeFiles:true,rememberLectures:true,...settings})[key];$(key).onchange=async()=>{await chrome.storage.local.set({settings:Object.fromEntries(options.map(k=>[k,$(k).checked]))});};}
   bindProviders();
-  $('save').onclick=async()=>{try{await chrome.storage.local.set({token:$('token').value.trim()});actionError='';await checkBridge();await loadProviders();await refresh();}catch(e){$('connection').textContent=e.message;}};
+  bindBanks();
+  $('save').onclick=async()=>{try{await chrome.storage.local.set({token:$('token').value.trim()});actionError='';await checkBridge();await loadProviders();await loadBanks();await refresh();}catch(e){$('connection').textContent=e.message;}};
   for(const [id,type]of [['start','START'],['stop','STOP'],['cancel','CANCEL'],['retry','RETRY']])$(id).onclick=async()=>{
     if(pending)return;
     pending=true;actionError='';
@@ -116,6 +211,7 @@ async function init(){
   };
   checkBridge();
   loadProviders();
+  loadBanks();
   await refresh();setInterval(refresh,2000);
 }
 init().catch(e=>{$('status').textContent=e.message;});

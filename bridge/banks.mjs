@@ -1,0 +1,549 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { courseScope } from './learning.mjs';
+
+const ID = /^[a-f0-9-]{36}$/;
+const MAX_DOCX_BYTES = 25 * 1024 * 1024;
+const MAX_XML_BYTES = 20 * 1024 * 1024;
+const MAX_BANKS = 100;
+const MAX_ENTRIES = 20000;
+
+async function atomicJson(filename, value) {
+  const temp = filename + '.' + crypto.randomUUID() + '.tmp';
+  await fs.mkdir(path.dirname(filename), { recursive: true });
+  try {
+    await fs.writeFile(temp, JSON.stringify(value, null, 2));
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(temp, filename); break; }
+      catch (e) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code) || attempt >= 6) throw e;
+        await new Promise(resolve => setTimeout(resolve, 25 * 2 ** attempt));
+      }
+    }
+  } finally { await fs.rm(temp, { force: true }).catch(() => {}); }
+}
+
+export function courseKey(url) {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try {
+    const scope = courseScope(url);
+    if (scope.type === 'edx') return `edx:${scope.id}`;
+    return `moodle:${scope.url}`;
+  } catch {}
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' || u.username || u.password) return null;
+    if (u.hostname === 'practicum.yandex.ru') {
+      const m = u.pathname.match(/^\/learn\/([^/]+)(?:\/|$)/);
+      if (m) return `practicum:${m[1]}`;
+    }
+    return `site:${u.origin}${u.pathname.replace(/\/$/, '')}`;
+  } catch { return null; }
+}
+
+function decodeXmlEntities(text) {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
+export function readZipEntry(buffer, targetName) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 22 || buffer.length > MAX_DOCX_BYTES) {
+    throw Error('Некорректный размер файла DOCX.');
+  }
+  // Find End of Central Directory record (0x06054b50).
+  const minOffset = Math.max(0, buffer.length - 65557);
+  let eocd = -1;
+  for (let i = buffer.length - 22; i >= minOffset; i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw Error('Файл не является корректным архивом DOCX.');
+  const cdSize = buffer.readUInt32LE(eocd + 12);
+  const cdOffset = buffer.readUInt32LE(eocd + 16);
+  if (cdOffset + cdSize > buffer.length) throw Error('Повреждённый каталог DOCX.');
+  let pos = cdOffset;
+  const end = cdOffset + cdSize;
+  while (pos + 46 <= end) {
+    if (buffer.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buffer.readUInt16LE(pos + 10);
+    const compSize = buffer.readUInt32LE(pos + 20);
+    const uncompSize = buffer.readUInt32LE(pos + 24);
+    const nameLen = buffer.readUInt16LE(pos + 28);
+    const extraLen = buffer.readUInt16LE(pos + 30);
+    const commentLen = buffer.readUInt16LE(pos + 32);
+    const localOffset = buffer.readUInt32LE(pos + 42);
+    const name = buffer.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (name !== targetName) continue;
+    if (uncompSize > MAX_XML_BYTES || compSize > MAX_DOCX_BYTES) throw Error('Содержимое DOCX превышает допустимый размер.');
+    if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw Error('Повреждённый заголовок файла в DOCX.');
+    }
+    const localNameLen = buffer.readUInt16LE(localOffset + 26);
+    const localExtraLen = buffer.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > buffer.length) throw Error('Повреждённые данные в DOCX.');
+    const compressed = buffer.subarray(dataStart, dataStart + compSize);
+    if (method === 0) return compressed;
+    if (method === 8) return zlib.inflateRawSync(compressed, { maxOutputLength: MAX_XML_BYTES });
+    throw Error('Неподдерживаемый метод сжатия в DOCX.');
+  }
+  throw Error(`В файле DOCX не найден ${targetName}.`);
+}
+
+function paragraphLines(pXml) {
+  // Split paragraph content by <w:br/> or <w:cr/>, extracting <w:t> text and <w:tab/>.
+  const segments = pXml.split(/<w:(?:br|cr)\b[^>]*\/?>/i);
+  const lines = [];
+  for (const seg of segments) {
+    let text = '';
+    const tokenRe = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>/gi;
+    let match;
+    while ((match = tokenRe.exec(seg)) !== null) {
+      text += match[1] !== undefined ? decodeXmlEntities(match[1]) : ' ';
+    }
+    const cleaned = text.replace(/\s+/g, ' ').trim();
+    if (cleaned) lines.push(cleaned);
+  }
+  return lines;
+}
+
+function stripBullet(value) {
+  return value.replace(/^[-–—•*·]\s+/, '').replace(/\s+/g, ' ').trim();
+}
+
+function extractTopLevelBlocks(bodyXml) {
+  // Walk top-level <w:p> and <w:tbl> elements inside <w:body>.
+  const blocks = [];
+  const tagRe = /<(\/?)w:(p|tbl)(?=[\s/>])[^>]*>/gi;
+  let depthTbl = 0;
+  let currentType = null;
+  let startIndex = -1;
+  let match;
+  while ((match = tagRe.exec(bodyXml)) !== null) {
+    const closing = match[1] === '/';
+    const name = match[2].toLowerCase();
+    const selfClosing = !closing && match[0].endsWith('/>');
+    if (name === 'tbl') {
+      if (!closing && !selfClosing) {
+        if (depthTbl === 0 && currentType === null) { currentType = 'tbl'; startIndex = match.index; }
+        depthTbl++;
+      } else if (closing) {
+        depthTbl = Math.max(0, depthTbl - 1);
+        if (depthTbl === 0 && currentType === 'tbl') {
+          blocks.push({ type: 'tbl', xml: bodyXml.slice(startIndex, match.index + match[0].length) });
+          currentType = null;
+          startIndex = -1;
+        }
+      }
+    } else if (name === 'p' && depthTbl === 0) {
+      if (!closing && !selfClosing && currentType === null) {
+        currentType = 'p';
+        startIndex = match.index;
+      } else if (closing && currentType === 'p') {
+        blocks.push({ type: 'p', xml: bodyXml.slice(startIndex, match.index + match[0].length) });
+        currentType = null;
+        startIndex = -1;
+      }
+    }
+  }
+  return blocks;
+}
+
+function parseTableRows(tblXml) {
+  const rows = [];
+  const trRe = /<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/gi;
+  let trMatch;
+  while ((trMatch = trRe.exec(tblXml)) !== null) {
+    const rowXml = trMatch[1];
+    const hasImage = /<a:blip\b|<v:imagedata\b/i.test(rowXml);
+    const cells = [];
+    const tcRe = /<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/gi;
+    let tcMatch;
+    while ((tcMatch = tcRe.exec(rowXml)) !== null) {
+      const cellXml = tcMatch[1];
+      const cellHasImage = /<a:blip\b|<v:imagedata\b/i.test(cellXml);
+      const lines = [];
+      const pRe = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/gi;
+      let pMatch;
+      while ((pMatch = pRe.exec(cellXml)) !== null) {
+        lines.push(...paragraphLines(pMatch[1]));
+      }
+      cells.push({ lines, hasImage: cellHasImage });
+    }
+    rows.push({ cells, hasImage });
+  }
+  return rows;
+}
+
+const TABLE_HEADER_RE = /^(?:вопрос|ответ|порядок|действия|методический подход|название|раздел\s*\d+)$/iu;
+
+export function parseDocx(buffer) {
+  const xml = readZipEntry(buffer, 'word/document.xml').toString('utf8');
+  const bodyMatch = xml.match(/<w:body\b[^>]*>([\s\S]*?)<\/w:body>/i);
+  if (!bodyMatch) throw Error('Не найдено содержимое документа DOCX.');
+  const blocks = extractTopLevelBlocks(bodyMatch[1]);
+  const entries = [];
+  let skippedImagesCount = 0;
+
+  for (const block of blocks) {
+    if (block.type === 'tbl') {
+      const rows = parseTableRows(block.xml);
+      for (const row of rows) {
+        if (row.cells.length < 2) continue;
+        const qText = row.cells[0].lines.join(' ').replace(/\s+/g, ' ').trim();
+        const rawAnswers = row.cells[1].lines.map(stripBullet).filter(Boolean);
+        if (!qText || TABLE_HEADER_RE.test(qText)) continue;
+        if (row.cells[0].hasImage || (row.cells[1].hasImage && !rawAnswers.length)) {
+          skippedImagesCount++;
+          continue;
+        }
+        if (!rawAnswers.length) continue;
+        if (rawAnswers.length === 1 && TABLE_HEADER_RE.test(rawAnswers[0])) continue;
+        entries.push({ question: qText, answers: [...new Set(rawAnswers)] });
+      }
+    } else if (block.type === 'p') {
+      const lines = paragraphLines(block.xml);
+      if (lines.length < 2) continue;
+      const question = lines[0];
+      const answers = [...new Set(lines.slice(1).map(stripBullet).filter(Boolean))];
+      if (question && answers.length) entries.push({ question, answers });
+    }
+  }
+  return { entries: sanitizeEntries(entries), skippedImagesCount };
+}
+
+export function parseJsonBank(text) {
+  const raw = JSON.parse(text);
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : null;
+  if (!list) throw Error('JSON-база должна быть массивом или объектом с полем entries.');
+  const entries = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const question = String(item.question ?? item.q ?? '').replace(/\s+/g, ' ').trim();
+    const rawAnswers = Array.isArray(item.answers) ? item.answers
+      : Array.isArray(item.a) ? item.a
+      : typeof item.answer === 'string' ? [item.answer]
+      : typeof item.a === 'string' ? [item.a]
+      : [];
+    const answers = [...new Set(rawAnswers.map(v => stripBullet(String(v ?? ''))).filter(Boolean))];
+    if (question && answers.length) entries.push({ question, answers });
+  }
+  return { entries: sanitizeEntries(entries), skippedImagesCount: 0 };
+}
+
+function sanitizeEntries(entries) {
+  if (entries.length > MAX_ENTRIES) throw Error(`Слишком много записей в базе (максимум ${MAX_ENTRIES}).`);
+  return entries.map(entry => ({
+    question: entry.question.slice(0, 14000),
+    answers: entry.answers.slice(0, 50).map(a => a.slice(0, 5000)),
+  }));
+}
+
+export function normalizeText(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .replace(/[\u200b-\u200d\ufeff\u00ad]/g, '')
+    .toLocaleLowerCase('ru')
+    .replaceAll('ё', 'е')
+    .replace(/[«»„“”"']/g, '')
+    .replace(/[–—−]/g, '-')
+    .replace(/…/g, '...')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeQuestion(value) {
+  return normalizeText(value)
+    .replace(/^(?:вопрос\s*№?\s*\d+\s*[:.)-]?\s*|\d+\s*[.)]\s+)/u, '')
+    .replace(/_+/g, ' ')
+    .replace(/[.…:?!,;]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeOption(value) {
+  return normalizeText(value)
+    .replace(/^(?:[a-zа-я0-9]{1,2}[.)]\s+|[-•*·]\s+)/u, '')
+    .replace(/[.;,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokensOf(value) {
+  return new Set((value.match(/[\p{L}\p{N}]{2,}/gu) || []));
+}
+
+function diceSimilarity(aTokens, bTokens) {
+  if (!aTokens.size || !bTokens.size) return 0;
+  let common = 0;
+  for (const token of aTokens) if (bTokens.has(token)) common++;
+  return (2 * common) / (aTokens.size + bTokens.size);
+}
+
+function matchOption(answerText, options) {
+  const normAns = normalizeOption(answerText);
+  if (!normAns) return null;
+  const exact = options.filter(opt => normalizeOption(opt.text) === normAns);
+  if (exact.length === 1) return exact[0].value;
+  if (exact.length > 1) return null;
+
+  const ansTokens = tokensOf(normAns);
+  if (ansTokens.size < 2) return null;
+  const scored = options.map(opt => ({
+    value: opt.value,
+    score: diceSimilarity(ansTokens, tokensOf(normalizeOption(opt.text))),
+  })).sort((a, b) => b.score - a.score);
+  if (!scored.length || scored[0].score < 0.88) return null;
+  if (scored.length > 1 && scored[0].score - scored[1].score < 0.05) return null;
+  return scored[0].value;
+}
+
+function resolveField(field, entryAnswers) {
+  if (!entryAnswers.length) return null;
+  if (field.type === 'radio' || field.type === 'select') {
+    if (entryAnswers.length !== 1) return null;
+    const val = matchOption(entryAnswers[0], field.options || []);
+    return val !== null ? [val] : null;
+  }
+  if (field.type === 'checkbox') {
+    const matched = [];
+    const seen = new Set();
+    for (const ans of entryAnswers) {
+      const val = matchOption(ans, field.options || []);
+      if (val === null || seen.has(val)) return null;
+      seen.add(val);
+      matched.push(val);
+    }
+    return matched.length ? matched : null;
+  }
+  if (field.type === 'text' || field.type === 'textarea') {
+    if (entryAnswers.length !== 1) return null;
+    const text = entryAnswers[0].trim();
+    return text ? [text] : null;
+  }
+  if (field.type === 'number') {
+    if (entryAnswers.length !== 1) return null;
+    const cleaned = entryAnswers[0].trim().replace(',', '.');
+    return /^-?\d+(?:\.\d+)?$/.test(cleaned) ? [cleaned] : null;
+  }
+  return null;
+}
+
+export function matchQuestions(questions, entries) {
+  if (!Array.isArray(questions) || !questions.length || !Array.isArray(entries) || !entries.length) {
+    return { matched: [], unmatched: questions || [] };
+  }
+  const indexed = entries.map((entry, idx) => {
+    const norm = normalizeQuestion(entry.question);
+    return { entry, idx, norm, tokens: tokensOf(norm) };
+  }).filter(item => item.norm.length > 0);
+
+  const byExact = new Map();
+  for (const item of indexed) {
+    if (!byExact.has(item.norm)) byExact.set(item.norm, []);
+    byExact.get(item.norm).push(item);
+  }
+
+  const matched = [];
+  const unmatched = [];
+
+  for (const question of questions) {
+    if (!Array.isArray(question.fields) || question.fields.length !== 1) {
+      unmatched.push(question);
+      continue;
+    }
+    const [field] = question.fields;
+    const qNorm = normalizeQuestion(question.text);
+    if (!qNorm) { unmatched.push(question); continue; }
+
+    let candidates = byExact.get(qNorm) || [];
+    if (!candidates.length) {
+      const qTokens = tokensOf(qNorm);
+      if (qTokens.size >= 3) {
+        const scored = indexed
+          .map(item => ({ item, score: diceSimilarity(qTokens, item.tokens) }))
+          .filter(x => x.score >= 0.86)
+          .sort((a, b) => b.score - a.score || a.item.idx - b.item.idx);
+        if (scored.length) {
+          const topScore = scored[0].score;
+          candidates = scored.filter(x => topScore - x.score <= 0.03).map(x => x.item);
+        }
+      }
+    }
+
+    const resolved = [];
+    for (const candidate of candidates) {
+      const values = resolveField(field, candidate.entry.answers);
+      if (values !== null) {
+        resolved.push({ key: JSON.stringify([...values].sort()), values });
+      }
+    }
+
+    if (!resolved.length) {
+      unmatched.push(question);
+      continue;
+    }
+    // Accept if all resolving candidates agree, or if the first (highest-priority bank) resolved uniquely among exact matches.
+    const uniqueKeys = new Set(resolved.map(r => r.key));
+    if (uniqueKeys.size === 1) {
+      matched.push({ id: question.id, fields: [{ id: field.id, values: resolved[0].values }] });
+    } else {
+      // If multiple banks have different answers for the same question, prefer the first one only when
+      // we had an exact question match from an earlier (higher-priority) bank.
+      const exactFirst = byExact.has(qNorm) ? resolved[0] : null;
+      if (exactFirst) {
+        matched.push({ id: question.id, fields: [{ id: field.id, values: exactFirst.values }] });
+      } else {
+        unmatched.push(question);
+      }
+    }
+  }
+
+  return { matched, unmatched };
+}
+
+export async function createBankStore({ dataDir }) {
+  const dir = path.resolve(dataDir);
+  const indexPath = path.join(dir, 'index.json');
+  await fs.mkdir(dir, { recursive: true });
+
+  let index = { banks: [], courses: {} };
+  try {
+    const parsed = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+    if (Array.isArray(parsed?.banks) && parsed?.courses && typeof parsed.courses === 'object') {
+      index = parsed;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  const cache = new Map();
+  let lock = Promise.resolve();
+  const serialize = fn => { const next = lock.then(fn); lock = next.catch(() => {}); return next; };
+  const saveIndex = () => atomicJson(indexPath, index);
+
+  async function loadEntries(bankId) {
+    if (cache.has(bankId)) return cache.get(bankId);
+    const data = JSON.parse(await fs.readFile(path.join(dir, `${bankId}.json`), 'utf8'));
+    cache.set(bankId, data);
+    return data;
+  }
+
+  return {
+    list({ courseURL } = {}) {
+      const key = courseURL ? courseKey(courseURL) : null;
+      const courseBankIds = key && index.courses[key] ? [...index.courses[key].bankIds] : [];
+      const banks = index.banks.map(bank => ({
+        ...bank,
+        linkedCourses: Object.entries(index.courses)
+          .filter(([, course]) => course.bankIds.includes(bank.id))
+          .map(([cKey, course]) => ({ key: cKey, courseURL: course.courseURL, courseTitle: course.courseTitle || '' })),
+      }));
+      return { banks, courseKey: key, courseBankIds };
+    },
+
+    async add({ name, fileName, contentBase64, courseURL, courseTitle }) {
+      const cleanName = String(name || '').trim() || String(fileName || '').replace(/\.(?:docx|json)$/i, '').trim();
+      if (!cleanName || cleanName.length > 120) throw Error('Укажите название базы (до 120 символов).');
+      const cleanFileName = path.basename(String(fileName || '')).trim();
+      const ext = path.extname(cleanFileName).toLowerCase();
+      if (!['.docx', '.json'].includes(ext)) throw Error('Поддерживаются только файлы .docx и .json.');
+      if (typeof contentBase64 !== 'string' || !contentBase64.length) throw Error('Файл базы пустой.');
+      const buffer = Buffer.from(contentBase64, 'base64');
+      if (!buffer.length || buffer.length > MAX_DOCX_BYTES) throw Error('Размер файла базы превышает допустимый предел (25 МБ).');
+
+      const parsed = ext === '.docx' ? parseDocx(buffer) : parseJsonBank(buffer.toString('utf8'));
+      if (!parsed.entries.length) {
+        throw Error(parsed.skippedImagesCount
+          ? 'В файле найдены только вопросы с картинками; текстовых пар «вопрос — ответ» не найдено.'
+          : 'Не удалось найти пары «вопрос — ответ» в файле.');
+      }
+
+      const key = courseURL ? courseKey(courseURL) : null;
+      if (courseURL && !key) throw Error('Не удалось определить курс для привязки базы.');
+
+      return serialize(async () => {
+        if (index.banks.length >= MAX_BANKS) throw Error(`Достигнут предел числа баз (${MAX_BANKS}).`);
+        const id = crypto.randomUUID();
+        const meta = {
+          id,
+          name: cleanName,
+          fileName: cleanFileName,
+          createdAt: Date.now(),
+          entriesCount: parsed.entries.length,
+          skippedImagesCount: parsed.skippedImagesCount,
+        };
+        await atomicJson(path.join(dir, `${id}.json`), parsed.entries);
+        cache.set(id, parsed.entries);
+        index.banks.unshift(meta);
+        if (key) {
+          const course = index.courses[key] || { courseURL, courseTitle: String(courseTitle || '').slice(0, 200), bankIds: [] };
+          if (courseTitle) course.courseTitle = String(courseTitle).slice(0, 200);
+          course.bankIds = [id, ...course.bankIds.filter(existing => existing !== id)];
+          index.courses[key] = course;
+        }
+        await saveIndex();
+        return { bank: meta, courseKey: key };
+      });
+    },
+
+    async setCourseLink({ courseURL, courseTitle, bankId, linked }) {
+      if (!ID.test(bankId || '')) throw Error('Некорректный идентификатор базы.');
+      const key = courseKey(courseURL);
+      if (!key) throw Error('Откройте страницу курса, чтобы привязать или отвязать базу.');
+      return serialize(async () => {
+        if (!index.banks.some(b => b.id === bankId)) throw Error('База не найдена.');
+        const course = index.courses[key] || { courseURL, courseTitle: String(courseTitle || '').slice(0, 200), bankIds: [] };
+        if (courseTitle) course.courseTitle = String(courseTitle).slice(0, 200);
+        if (linked) {
+          course.bankIds = [bankId, ...course.bankIds.filter(id => id !== bankId)];
+          index.courses[key] = course;
+        } else {
+          course.bankIds = course.bankIds.filter(id => id !== bankId);
+          if (!course.bankIds.length) delete index.courses[key];
+          else index.courses[key] = course;
+        }
+        await saveIndex();
+        return { courseKey: key, courseBankIds: index.courses[key]?.bankIds || [] };
+      });
+    },
+
+    async remove(bankId) {
+      if (!ID.test(bankId || '')) throw Error('Некорректный идентификатор базы.');
+      return serialize(async () => {
+        if (!index.banks.some(b => b.id === bankId)) throw Error('База не найдена.');
+        index.banks = index.banks.filter(b => b.id !== bankId);
+        for (const [key, course] of Object.entries(index.courses)) {
+          course.bankIds = course.bankIds.filter(id => id !== bankId);
+          if (!course.bankIds.length) delete index.courses[key];
+        }
+        cache.delete(bankId);
+        await fs.rm(path.join(dir, `${bankId}.json`), { force: true });
+        await saveIndex();
+        return { ok: true };
+      });
+    },
+
+    async matchPage(page) {
+      const key = courseKey(page?.courseURL) || courseKey(page?.url);
+      if (!key) return null;
+      const bankIds = index.courses[key]?.bankIds || [];
+      if (!bankIds.length) return null;
+      const allEntries = [];
+      for (const bankId of bankIds) {
+        try { allEntries.push(...await loadEntries(bankId)); } catch {}
+      }
+      if (!allEntries.length) return null;
+      const result = matchQuestions(page.questions || [], allEntries);
+      return { ...result, bankCount: bankIds.length, courseKey: key };
+    },
+  };
+}
