@@ -40,6 +40,7 @@ async function harness(overrides = {}) {
     practicumSubmit: () => model.practicumSubmit,
     scan: () => copy(model.snapshot), hash: async value => hash(value),
     apply: (snapshot, result) => applied.push({ snapshot, result }),
+    submitAnswered: (snapshot, answers) => model.submitAnswered ? model.submitAnswered(snapshot, answers) : 0,
     syncShareAnswers: () => model.suggestions || [],
     all: selector => selector === 'video' ? model.videos : selector.startsWith('#unit-iframe') && model.iframe ? [model.iframe] : [],
     visible: () => true, text: el => el.textContent || '',
@@ -363,4 +364,91 @@ test('SPA next clears applied prior job and creates a fresh job for new question
   assert.deepEqual(h.applied, []); assert.deepEqual(h.assigned, []);
   assert.equal(h.messages.filter(m => m.type === 'JOB').length, 0);
   assert.equal(h.state.running, true);
+});
+
+test('skipNeedsInput skips pages with empty needs_input result and advances', async () => {
+  const next = `${origin}/mod/page/view.php?id=31`;
+  const snapshot = { page: { url: currentURL, title: 'Тест', context: '', questions: [question('q1')] }, unsupported: [], assignment: false, needsFiles: false };
+  const job = { status: 'needs_input', message: 'Недостаточно данных', result: { status: 'needs_input', message: 'Недостаточно данных', answers: [], files: [] } };
+  const h = await harness({
+    settings: { autoNext: true, skipNeedsInput: true },
+    state: { jobId: 'job-1', courseEntries: [{ url: currentURL }, { url: next }] },
+    signatureFromSnapshot: true,
+    model: { snapshot, job },
+  });
+  await h.tick();
+  assert.deepEqual(h.applied, []);
+  assert.deepEqual(h.assigned, [next]);
+  assert.equal(h.state.running, true);
+});
+
+test('skipNeedsInput fills partial answers on Moodle and skips without submitting', async () => {
+  const next = `${origin}/mod/page/view.php?id=32`;
+  const snapshot = { page: { url: currentURL, title: 'Тест', context: '', questions: [question('q1'), question('q2')] }, unsupported: [], assignment: false, needsFiles: false };
+  const job = { status: 'needs_input', result: { status: 'needs_input', message: 'q2 не найден', answers: [{ id: 'q1', fields: [{ id: 'q1-field', values: ['A'] }] }], files: [] } };
+  const h = await harness({
+    settings: { autoNext: true, autoSubmit: true, skipNeedsInput: true },
+    state: { jobId: 'job-2', courseEntries: [{ url: currentURL }, { url: next }] },
+    signatureFromSnapshot: true,
+    model: { snapshot, job },
+  });
+  h.model.submit = h.control('submit');
+  await h.tick();
+  assert.equal(h.applied.length, 1);
+  assert.equal(h.applied[0].result.answers[0].fields[0].values[0], 'A');
+  assert.deepEqual(h.clicks, []);
+  assert.deepEqual(h.assigned, [next]);
+  assert.equal(h.state.running, true);
+});
+
+test('skipNeedsInput submits answered OpenEdu questions and advances instead of waiting for grading', async () => {
+  const home = 'https://apps.openedu.ru/learning/course/course-v1:test+ABC+2026/home';
+  const pathname = '/learning/course/course-v1:test+ABC+2026/block-v1:test+ABC+2026+type@vertical+block@u1';
+  const lesson = 'https://apps.openedu.ru' + pathname;
+  const snapshot = { page: { url: lesson, title: 'Тест', context: '', questions: [question('q1'), question('q2')] }, unsupported: [], assignment: false, needsFiles: false };
+  const job = { status: 'needs_input', result: { status: 'needs_input', message: 'q2 не найден', answers: [{ id: 'q1', fields: [{ id: 'q1-field', values: ['A'] }] }], files: [] } };
+  let submittedCount = 0;
+  const h = await harness({
+    courseURL: home,
+    location: { href: lesson, origin: 'https://apps.openedu.ru', pathname },
+    state: { origin: 'https://apps.openedu.ru', pageURL: lesson, courseURL: home, jobId: 'job-edx' },
+    settings: { autoNext: true, autoSubmit: true, skipNeedsInput: true },
+    signatureFromSnapshot: true,
+    model: {
+      snapshot,
+      job,
+      submitAnswered: (_snap, answers) => { submittedCount += answers.length; return answers.length; },
+    },
+  });
+  h.model.next = h.control('next', () => {
+    h.model.snapshot = { ...snapshot, page: { ...snapshot.page, questions: [question('q3')] } };
+  });
+  await h.tick();
+  assert.equal(h.applied.length, 1);
+  assert.equal(submittedCount, 1);
+  assert.equal(h.state.edxSubmittedJob, 'job-edx');
+  assert.equal(h.state.edxAwaitingGradeJob, undefined);
+  assert.deepEqual(h.clicks, ['next']);
+  assert.equal(h.state.running, true);
+  // Next tick after in-place SPA advance creates a fresh job for q3.
+  await h.tick();
+  const creates = h.messages.filter(m => m.type === 'CREATE');
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].page.questions[0].id, 'q3');
+});
+
+test('skipNeedsInput pauses when autoNext is disabled', async () => {
+  const next = `${origin}/mod/page/view.php?id=33`;
+  const snapshot = { page: { url: currentURL, title: 'Тест', context: '', questions: [question('q1')] }, unsupported: [], assignment: false, needsFiles: false };
+  const job = { status: 'needs_input', message: 'Нужен ввод', result: { status: 'needs_input', message: 'Нужен ввод', answers: [], files: [] } };
+  const h = await harness({
+    settings: { autoNext: false, skipNeedsInput: true },
+    state: { jobId: 'job-3', courseEntries: [{ url: currentURL }, { url: next }] },
+    signatureFromSnapshot: true,
+    model: { snapshot, job },
+  });
+  await h.tick();
+  assert.deepEqual(h.assigned, []);
+  assert.equal(h.state.running, false);
+  assert.match(h.state.message, /Нужен ввод/);
 });

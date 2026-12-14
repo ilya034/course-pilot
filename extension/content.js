@@ -434,7 +434,7 @@
       if(!generic&&A.assessmentComplete()){
         await advance(state,settings);return;
       }
-      const advancedInPlace=state.applied && (generic||/следующ(?:ий урок|ее задание)/.test(state.acted||''));
+      const advancedInPlace=(state.applied&&generic)||/следующ(?:ий урок|ее задание)/.test(state.acted||'');
       const includeContext=!state.jobId||advancedInPlace;
       const edxScope=N.scopeOf?.(location.href);
       const direct=edxScope?.type==='edx'?A.scan({includeContext}):null;
@@ -500,6 +500,10 @@
               await assertRunning();
               A.apply(snapshot,{answers:suggestions},{partial:true});
             }
+            if(settings.skipNeedsInput===true&&settings.autoNext&&!generic&&!practicum){
+              state=await patch({message:'Варианты без текстового описания. Пропускаю страницу.'});
+              await advance(state,settings);return;
+            }
             await pause('Варианты без текстового описания требуют ручного ответа.');return;
           }
           if(!suggestions.length||questions.length){
@@ -536,7 +540,14 @@
               .find(question=>question.id===answer.id)?.fields.find(spec=>spec.id===field.id)?.type==='checkbox')
           })).filter(answer=>answer.fields.length);
           const partial=job.result.status==='needs_input'||state.filteredUnreadable===true;
-          if(partial&&!answers.length){await pause(job.message||'Нет готовых ответов');return;}
+          const skipPartial=partial&&settings.skipNeedsInput===true&&settings.autoNext&&!generic&&!practicum;
+          if(partial&&!answers.length){
+            if(skipPartial){
+              state=await patch({message:'Есть вопросы, требующие ввода. Пропускаю страницу.'});
+              await advance(state,settings);return;
+            }
+            await pause(job.message||'Нет готовых ответов');return;
+          }
           const result={...job.result,answers,status:partial?'needs_input':'ready'};
           let current=null;
           if(embedded){
@@ -561,8 +572,20 @@
                 if(reply.pending)return;
                 submitted=reply.submitted||0;
               }else submitted=A.submitAnswered(current,answers);
-              if(submitted)state=await patch({edxSubmittedJob:state.jobId,edxAwaitingGradeJob:state.jobId,edxAwaitingGradeMessage:'OpenEdu: ответы отправлены. Ожидаю подтверждения выполнения.'});
+              if(submitted){
+                state=await patch(skipPartial
+                  ? {edxSubmittedJob:state.jobId,message:`OpenEdu: отправлено ответов — ${submitted}. Пропускаю страницу с вопросами, требующими ввода.`}
+                  : {edxSubmittedJob:state.jobId,edxAwaitingGradeJob:state.jobId,edxAwaitingGradeMessage:'OpenEdu: ответы отправлены. Ожидаю подтверждения выполнения.'});
+              }
             }
+          }
+          if(skipPartial){
+            if(submitted){
+              await sleep(600);
+              if(pageIdentity()!==sessionURL)return;
+            }
+            if(!submitted)state=await patch({message:'Готовые ответы вписаны. Пропускаю страницу с вопросами, требующими ввода.'});
+            await advance(state,settings);return;
           }
           if(partial&&openEdx){
             const message=submitted?`OpenEdu: отправлено ответов — ${submitted}. Заполните и отправьте остальные поля вручную.`:'OpenEdu: готовые ответы вписаны. Заполните и отправьте остальные поля вручную.';

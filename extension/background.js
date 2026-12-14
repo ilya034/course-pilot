@@ -2,7 +2,7 @@ importScripts('navigation.js');
 const {normalizeURL,practicumLessonURL,moodlePage,scopeOf,inScope}=globalThis.CoursePilotNavigation;
 const HOSTS = new Set(['apps.openedu.ru','courses.openedu.ru','openedu.ru','learnonline.hse.ru','elearn.urfu.ru','exam1.urfu.ru']);
 const BASE = 'http://127.0.0.1:17863';
-const defaults = {autoNext:true, autoSubmit:false, playVideo:true, makeFiles:true,rememberLectures:true,transcribeVideo:true};
+const defaults = {autoNext:true, autoSubmit:false, playVideo:true, makeFiles:true,rememberLectures:true,transcribeVideo:true,skipNeedsInput:false};
 const queues = new Map();
 const allowed = url => {
   try {

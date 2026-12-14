@@ -2,7 +2,7 @@ const $=id=>document.getElementById(id);
 let tabId, tabURL, tabTitle='', courseURL='', currentCourseKey=null, isPopup=true, actionError='', pending=false;
 let providersList=[], editingProviderId=null;
 const defaultConfigPlaceholder='По умолчанию ArgonBridge\\config.json в профиле Windows';
-const options=['autoNext','autoSubmit','makeFiles','rememberLectures'];
+const options=['autoNext','autoSubmit','makeFiles','rememberLectures','skipNeedsInput'];
 async function send(type,extra={}){const r=await chrome.runtime.sendMessage({type,tabId,...extra});if(r?.error||!r?.data)throw Error(r?.error||'Фоновый процесс не ответил. Перезагрузите расширение.');return r.data;}
 async function checkBridge(){
   try{
@@ -290,7 +290,7 @@ async function init(){
   $('version').textContent=chrome.runtime.getManifest().version;
   const {token,settings}=await chrome.storage.local.get(['token','settings']);
   $('token').value=token||'';
-  for(const key of options){$(key).checked=({autoNext:true,autoSubmit:false,makeFiles:true,rememberLectures:true,...settings})[key];$(key).onchange=async()=>{await chrome.storage.local.set({settings:Object.fromEntries(options.map(k=>[k,$(k).checked]))});};}
+  for(const key of options){$(key).checked=({autoNext:true,autoSubmit:false,makeFiles:true,rememberLectures:true,skipNeedsInput:false,...settings})[key];$(key).onchange=async()=>{await chrome.storage.local.set({settings:Object.fromEntries(options.map(k=>[k,$(k).checked]))});};}
   bindProviders();
   bindBanks();
   $('save').onclick=async()=>{try{await chrome.storage.local.set({token:$('token').value.trim()});actionError='';await checkBridge();await loadProviders();await loadBanks();await refresh();}catch(e){$('connection').textContent=e.message;}};
